@@ -18,12 +18,53 @@ public class PipelineRunner {
     private final ArtifactStore artifactStore;
     private final JdbcClient jdbc;
     private final ObjectMapper mapper;
+    private final AgentRegistry agentRegistry;
 
-    public PipelineRunner(AgentRegistry registry, ArtifactStore artifactStore, JdbcClient jdbc, ObjectMapper mapper) {
+    public PipelineRunner(AgentRegistry registry, ArtifactStore artifactStore, JdbcClient jdbc, ObjectMapper mapper, AgentRegistry agentRegistry) {
         this.registry = registry;
         this.artifactStore = artifactStore;
         this.jdbc = jdbc;
         this.mapper = mapper;
+        this.agentRegistry = agentRegistry;
+    }
+
+    @Transactional
+    public <I, O> O runSingleStep(
+            UUID runId,
+            int revision,
+            String stepName,
+            AgentStep<I, O> step,
+            Map<String, Object> inputPayload,
+            WorkflowContext ctx) {
+
+        Object typedInput = resolveStepInput(stepName, step, inputPayload, ctx);
+
+        long startNs = System.nanoTime();
+        try {
+            O output = invokeStepExecute(step, ctx, typedInput);
+            long latencyMs = (System.nanoTime() - startNs) / 1_000_000;
+
+            artifactStore.saveImmutable(runId, stepName, revision, step.schemaVersion(), output);
+            recordExecution(runId, stepName, revision, "deterministic-or-spring-ai", latencyMs, "SUCCESS", null);
+            return output;
+        } catch (Exception ex) {
+            long latencyMs = (System.nanoTime() - startNs) / 1_000_000;
+            recordExecution(runId, stepName, revision, "deterministic-or-spring-ai", latencyMs, "FAILED", ex.getMessage());
+            throw ex;
+        }
+    }
+
+    public void runSequence(
+            UUID runId,
+            int revision,
+            List<String> stepNames,
+            Map<String, Object> inputPayload,
+            WorkflowContext ctx) {
+        for (String stepName : stepNames) {
+            AgentStep<?, ?> step = agentRegistry.find(stepName)
+                    .orElseThrow(() -> new IllegalStateException("Unknown agent step: " + stepName));
+            runSingleStep(runId, revision, stepName, step, inputPayload, ctx);
+        }
     }
 
     @Transactional
