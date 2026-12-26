@@ -1,0 +1,20 @@
+start postgres
+cd /Users/abhishek/Tools/pgsql
+
+mkdir -p pgsql-data pgsql-logs
+bin/initdb -D pgsql-data -U postgres --encoding=UTF8 --locale=C
+bin/pg_ctl -D pgsql-data -l pgsql-logs/server.log start
+
+bin/psql -h localhost -U postgres -d postgres
+bin/pg_ctl -D pgsql-data status
+bin/pg_ctl -D pgsql-data stop
+
+
+##Create and grant permission for editor role
+
+CREATE USER editor WITH PASSWORD 'editor_dev_password' CREATEDB;
+CREATE DATABASE editor_db OWNER editor;
+
+\c editor_db
+ALTER DATABASE editor_db OWNER TO editor;
+GRANT ALL ON SCHEMA public TO editor;
