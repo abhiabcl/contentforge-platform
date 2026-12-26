@@ -4,6 +4,9 @@ import com.av.contentforge.spi.AgentStep;
 import com.av.contentforge.spi.WorkflowContext;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import org.springframework.stereotype.Component;
 
@@ -41,24 +44,58 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
     }
 
     @Override
-    public WriterOutput execute(WorkflowContext context, WriterInput input) {
-        String topic = input.topicDescription() != null && !input.topicDescription().isBlank()
-                ? input.topicDescription()
-                : "Distributed workflows";
+    public WriterOutput execute(WorkflowContext ctx, WriterInput input) {
+        Map<String, Object> payload = ctx.inputPayload() != null ? ctx.inputPayload() : Map.of();
+        Map<String, Object> priorArtifacts = ctx.priorArtifacts() != null ? ctx.priorArtifacts() : Map.of();
+        int revision = ctx.activeRevision();
 
-        String title = "Practical Guide: " + topic;
-        List<String> citations = input.research() != null && input.research().sources() != null
-                ? input.research().sources().stream().map(s -> "[" + s.id() + "]").toList()
-                : List.of();
+        String reviewerNotes = Objects.toString(payload.getOrDefault("reviewerNotes", ""), "").trim();
+        String feedbackInstruction = revision > 1 && !reviewerNotes.isBlank()
+                ? "\n\nReviewer feedback (revision " + revision + "): " + reviewerNotes
+                : "";
 
-        String citationSuffix = citations.isEmpty() ? "" : " " + String.join(", ", citations);
+        return draftContent(input, priorArtifacts, feedbackInstruction, revision);
+    }
 
-        return new WriterOutput(
-                title,
-                "practical-guide-draft",
-                "# " + title + "\n\nGrounded draft for revision " + context.activeRevision() + citationSuffix + ".",
-                "New post: " + title + citationSuffix + " #java #architecture",
-                citations
-        );
+    private WriterOutput draftContent(
+            WriterInput input,
+            Map<String, Object> priorArtifacts,
+            String feedbackInstruction,
+            int revision) {
+        String topic = input != null && input.topicDescription() != null && !input.topicDescription().isBlank()
+                ? input.topicDescription().trim()
+                : "Untitled Topic";
+
+        String title = revision > 1 ? topic + " (Rev " + revision + ")" : topic;
+        String slug = toSlug(revision > 1 ? topic + "-rev-" + revision : topic);
+
+        StringBuilder body = new StringBuilder();
+        body.append("# ").append(title).append("\n\n");
+        body.append("Draft generated for revision ").append(revision).append(".\n");
+
+        if (input != null && input.research() != null) {
+            body.append("\n## Research Summary\n");
+            body.append(input.research()).append("\n");
+        } else if (priorArtifacts.containsKey("ResearchAgent")) {
+            body.append("\n## Research Context\n");
+            body.append(priorArtifacts.get("ResearchAgent")).append("\n");
+        }
+
+        if (!feedbackInstruction.isBlank()) {
+            body.append("\n## Revisions Applied").append(feedbackInstruction).append("\n");
+        }
+
+        String socialCopy = revision > 1
+                ? "Updated post (Rev " + revision + "): " + title
+                : "New post: " + title;
+
+        return new WriterOutput(title, slug, body.toString(), socialCopy, List.of());
+    }
+
+    private String toSlug(String value) {
+        String normalized = value.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9]+", "-")
+                .replaceAll("^-|-$", "");
+        return normalized.isBlank() ? "draft" : normalized;
     }
 }

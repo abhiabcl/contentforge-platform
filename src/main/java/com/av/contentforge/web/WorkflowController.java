@@ -1,12 +1,15 @@
 package com.av.contentforge.web;
 
 import com.av.contentforge.orchestrator.PipelineRunner;
+import com.av.contentforge.orchestrator.RevisionService;
 import com.av.contentforge.publishers.PublishingService;
 import com.av.contentforge.spi.RunState;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -25,21 +28,25 @@ public class WorkflowController {
     private final PipelineRunner pipelineRunner;
     private final PublishingService publishingService;
     private final ObjectMapper mapper;
+    private final RevisionService revisionService;
 
     public WorkflowController(
             JdbcClient jdbc,
             PipelineRunner pipelineRunner,
             PublishingService publishingService,
-            ObjectMapper mapper
+            ObjectMapper mapper,
+            RevisionService revisionService
     ) {
         this.jdbc = jdbc;
         this.pipelineRunner = pipelineRunner;
         this.publishingService = publishingService;
         this.mapper = mapper;
+        this.revisionService = revisionService;
     }
 
     public record CreateRunRequest(String topicDescription, String contentType) {}
-    public record ApprovalRequest(String action, String actorId, String notes, String platform) {}
+
+    public record DecisionRequest(String action, String actorId, String notes, String platform) {}
 
     @PostMapping
     public Map<String, Object> createAndRun(@RequestBody CreateRunRequest req) throws Exception {
@@ -70,34 +77,76 @@ public class WorkflowController {
 
     @GetMapping("/{runId}")
     public Map<String, Object> getRun(@PathVariable UUID runId) {
-        return jdbc.sql("SELECT id, state, active_revision, updated_at FROM workflow_runs WHERE id = :id")
-                .param("id", runId)
-                .query()
-                .singleRow();
+        return loadRunSummary(runId);
     }
 
     @PostMapping("/{runId}/decision")
-    public Map<String, Object> decide(@PathVariable UUID runId, @RequestBody ApprovalRequest req) {
-        jdbc.sql("""
-            INSERT INTO approval_events (run_id, revision, action, actor_id, notes)
-            VALUES (:runId, 1, :action, :actorId, :notes)
-            """)
-                .param("runId", runId)
-                .param("action", req.action())
-                .param("actorId", req.actorId())
-                .param("notes", req.notes())
-                .update();
+    public ResponseEntity<?> decide(
+            @PathVariable UUID runId,
+            @RequestBody DecisionRequest request
+    ) {
+        int currentRevision = loadActiveRevision(runId);
+        recordApprovalEvent(runId, currentRevision, request);
 
-        switch (req.action()) {
+        return switch (request.action()) {
             case "APPROVE" -> {
                 pipelineRunner.transitionState(runId, RunState.APPROVED);
-                String target = req.platform() == null ? "MOCK_BLOG" : req.platform();
+                String target = request.platform() == null ? "MOCK_BLOG" : request.platform();
                 publishingService.publishNow(runId, target);
+                yield ResponseEntity.ok(loadRunSummary(runId));
             }
-            case "REJECT" -> pipelineRunner.transitionState(runId, RunState.REJECTED);
-            default -> throw new IllegalArgumentException("Unsupported action in v1 slice: " + req.action());
-        }
+            case "REQUEST_CHANGES" -> {
+                RevisionService.RevisionResult result =
+                        revisionService.requestChanges(runId, request.actorId(), request.notes());
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("runId", result.runId());
+                body.put("activeRevision", result.activeRevision());
+                body.put("state", result.state());
+                yield ResponseEntity.ok(body);
+            }
+            case "REJECT" -> {
+                pipelineRunner.transitionState(runId, RunState.REJECTED);
+                yield ResponseEntity.ok(loadRunSummary(runId));
+            }
+            default -> throw new IllegalArgumentException("Unsupported action: " + request.action());
+        };
+    }
 
-        return getRun(runId);
+    private int loadActiveRevision(UUID runId) {
+        return jdbc.sql("SELECT active_revision FROM workflow_runs WHERE id = :id")
+                .param("id", runId)
+                .query(Integer.class)
+                .single();
+    }
+
+    private void recordApprovalEvent(UUID runId, int revision, DecisionRequest request) {
+        jdbc.sql("""
+            INSERT INTO approval_events (run_id, revision, action, actor_id, notes)
+            VALUES (:runId, :revision, :action, :actorId, :notes)
+            """)
+                .param("runId", runId)
+                .param("revision", revision)
+                .param("action", request.action())
+                .param("actorId", request.actorId())
+                .param("notes", request.notes())
+                .update();
+    }
+
+    private Map<String, Object> loadRunSummary(UUID runId) {
+        return jdbc.sql("""
+            SELECT id, state, active_revision, updated_at
+            FROM workflow_runs
+            WHERE id = :id
+            """)
+                .param("id", runId)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("runId", rs.getObject("id", UUID.class));
+                    row.put("state", rs.getString("state"));
+                    row.put("activeRevision", rs.getInt("active_revision"));
+                    row.put("updatedAt", rs.getObject("updated_at"));
+                    return row;
+                })
+                .single();
     }
 }
