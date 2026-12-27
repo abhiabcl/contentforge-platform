@@ -2,7 +2,26 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:8080}"
-DB_URL="${DB_URL:-${DATABASE_URL:-}}"
+
+PG_BIN="${PG_BIN:-/Users/abhishek/Tools/pgsql/bin}"
+if [[ -d "$PG_BIN" && ":${PATH}:" != *":${PG_BIN}:"* ]]; then
+  export PATH="${PG_BIN}:${PATH}"
+fi
+
+DB_HOST="${DB_HOST:-localhost}"
+DB_PORT="${DB_PORT:-5432}"
+DB_NAME="${DB_NAME:-editor_db}"
+DB_USER="${DB_USER:-editor}"
+DB_PASS="${DB_PASS:-editor_dev_password}"
+
+if [[ -z "${DB_URL:-}" ]]; then
+  if [[ -n "${DB_PASS:-}" ]]; then
+    DB_URL="postgresql://${DB_USER}:${DB_PASS}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
+  else
+    DB_URL="postgresql://${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
+  fi
+fi
+export DB_URL
 
 b1=$(mktemp); c1=$(mktemp); b2=$(mktemp); c2=$(mktemp)
 b3=$(mktemp); c3=$(mktemp); b4=$(mktemp); c4=$(mktemp)
@@ -147,14 +166,14 @@ if [[ -n "$DB_URL" ]] && command -v psql >/dev/null 2>&1; then
   NULL_SHA_COUNT=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM workflow_artifacts WHERE run_id IN ('${RUN_1}'::uuid, '${RUN_2}'::uuid) AND sha256 IS NULL;")
   [[ "$NULL_SHA_COUNT" -eq 0 ]]
 
-  PUB_TABLE=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT COALESCE(to_regclass('public.publications')::text, '');")
+  PUB_TABLE=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT COALESCE(to_regclass('public.publish_attempts')::text, '');")
   if [[ -n "$PUB_TABLE" ]]; then
-    PUB_COUNT_1=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM publications WHERE run_id = '${RUN_1}'::uuid;")
-    PUB_COUNT_2=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM publications WHERE run_id = '${RUN_2}'::uuid;")
+    PUB_COUNT_1=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM publish_attempts WHERE run_id = '${RUN_1}'::uuid;")
+    PUB_COUNT_2=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM publish_attempts WHERE run_id = '${RUN_2}'::uuid;")
     [[ "$PUB_COUNT_1" -eq 1 && "$PUB_COUNT_2" -eq 1 ]]
     echo "PASS 5: DB idempotency=1, sha256 complete, publications=1 per run (run1=${PUB_COUNT_1}, run2=${PUB_COUNT_2})"
   else
-    echo "PASS 5: DB idempotency=1 and sha256 complete (publications table not present; skipped ledger count)"
+    echo "PASS 5: DB idempotency=1 and sha256 complete (publish_attempts table not present; skipped ledger count)"
   fi
 else
   echo "SKIP 5: set DB_URL (or DATABASE_URL) with psql installed to run local DB checks"
