@@ -1,14 +1,44 @@
 package com.av.contentforge.agents;
 
+import com.av.contentforge.ai.LlmTelemetrySink;
+import com.av.contentforge.ai.StructuredLlmGateway;
+import com.av.contentforge.config.ContentForgeAiProperties;
 import com.av.contentforge.spi.AgentStep;
 import com.av.contentforge.spi.WorkflowContext;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
 @Component
 public class ResearchAgent implements AgentStep<ResearchInput, ResearchOutput> {
+
+    private static final String SYSTEM_PROMPT = """
+            You are ResearchAgent. Given a topic description, produce concise, accurate
+            research findings as structured output with a clear topic and credible source
+            summaries. Do not invent external URLs unless grounded in the prompt; use
+            descriptive titles and concise notes.
+            """;
+
+    private final StructuredLlmGateway gateway;
+    private final ContentForgeAiProperties aiProps;
+    private final LlmTelemetrySink telemetrySink;
+    private final ChatClient researchChatClient;
+
+    public ResearchAgent(
+            StructuredLlmGateway gateway,
+            ContentForgeAiProperties aiProps,
+            LlmTelemetrySink telemetrySink,
+            @Qualifier("researchChatClient") ObjectProvider<ChatClient> researchChatClientProvider
+    ) {
+        this.gateway = gateway;
+        this.aiProps = aiProps;
+        this.telemetrySink = telemetrySink;
+        this.researchChatClient = researchChatClientProvider.getIfAvailable();
+    }
 
     @Override
     public String agentName() {
@@ -43,13 +73,35 @@ public class ResearchAgent implements AgentStep<ResearchInput, ResearchOutput> {
     @Override
     public ResearchOutput execute(WorkflowContext context, ResearchInput input) {
         String topic = (input != null && input.topicDescription() != null && !input.topicDescription().isBlank())
-                ? input.topicDescription()
+                ? input.topicDescription().trim()
                 : "Distributed workflows";
+
+        if (isLiveProvider() && researchChatClient != null) {
+            String modelName = aiProps.models().research();
+            String userPrompt = "Research topic: " + topic
+                    + "\nBrand profile version: " + (context != null ? context.brandProfileVersion() : 1);
+
+            StructuredLlmGateway.LlmResult<ResearchOutput> result = gateway.callStructured(
+                    researchChatClient,
+                    modelName,
+                    SYSTEM_PROMPT,
+                    userPrompt,
+                    ResearchOutput.class
+            );
+
+            if (context != null) {
+                telemetrySink.record(context.runId(), context.activeRevision(), agentName(), result);
+            }
+            return result.value();
+        }
 
         List<SourceItem> sources = List.of(
                 new SourceItem(1, "https://example.local/sources/1", "Key facts for " + topic)
         );
-
         return new ResearchOutput(topic, sources);
+    }
+
+    private boolean isLiveProvider() {
+        return aiProps != null && "openai".equalsIgnoreCase(aiProps.provider());
     }
 }

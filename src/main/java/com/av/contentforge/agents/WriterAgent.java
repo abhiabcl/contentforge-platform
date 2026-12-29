@@ -1,5 +1,8 @@
 package com.av.contentforge.agents;
 
+import com.av.contentforge.ai.LlmTelemetrySink;
+import com.av.contentforge.ai.StructuredLlmGateway;
+import com.av.contentforge.config.ContentForgeAiProperties;
 import com.av.contentforge.spi.AgentStep;
 import com.av.contentforge.spi.WorkflowContext;
 import java.time.Duration;
@@ -8,10 +11,37 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
 @Component
 public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
+
+    private static final String SYSTEM_PROMPT = """
+            You are WriterAgent. Given a topic description, optional research findings,
+            and optional reviewer feedback, produce a clear technical article and concise
+            social copy as structured output matching WriterOutput. Keep slug URL-safe
+            (lowercase letters, numbers, and hyphens).
+            """;
+
+    private final StructuredLlmGateway gateway;
+    private final ContentForgeAiProperties aiProps;
+    private final LlmTelemetrySink telemetrySink;
+    private final ChatClient writerChatClient;
+
+    public WriterAgent(
+            StructuredLlmGateway gateway,
+            ContentForgeAiProperties aiProps,
+            LlmTelemetrySink telemetrySink,
+            @Qualifier("writerChatClient") ObjectProvider<ChatClient> writerChatClientProvider
+    ) {
+        this.gateway = gateway;
+        this.aiProps = aiProps;
+        this.telemetrySink = telemetrySink;
+        this.writerChatClient = writerChatClientProvider.getIfAvailable();
+    }
 
     @Override
     public String agentName() {
@@ -53,6 +83,36 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
         String feedbackInstruction = revision > 1 && !reviewerNotes.isBlank()
                 ? "\n\nReviewer feedback (revision " + revision + "): " + reviewerNotes
                 : "";
+
+        if (isLiveProvider() && writerChatClient != null) {
+            String topic = (input != null && input.topicDescription() != null && !input.topicDescription().isBlank())
+                    ? input.topicDescription().trim()
+                    : "Untitled Topic";
+            Object researchContext = (input != null && input.research() != null)
+                    ? input.research()
+                    : priorArtifacts.get("ResearchAgent");
+
+            StringBuilder userPrompt = new StringBuilder();
+            userPrompt.append("Topic: ").append(topic).append("\n");
+            userPrompt.append("Revision: ").append(revision).append("\n");
+            if (researchContext != null) {
+                userPrompt.append("Research context: ").append(researchContext).append("\n");
+            }
+            if (!feedbackInstruction.isBlank()) {
+                userPrompt.append(feedbackInstruction.trim()).append("\n");
+            }
+
+            StructuredLlmGateway.LlmResult<WriterOutput> result = gateway.callStructured(
+                    writerChatClient,
+                    aiProps.models().writer(),
+                    SYSTEM_PROMPT,
+                    userPrompt.toString(),
+                    WriterOutput.class
+            );
+
+            telemetrySink.record(ctx.runId(), revision, agentName(), result);
+            return result.value();
+        }
 
         return draftContent(input, priorArtifacts, feedbackInstruction, revision);
     }
@@ -97,5 +157,9 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
                 .replaceAll("[^a-z0-9]+", "-")
                 .replaceAll("^-|-$", "");
         return normalized.isBlank() ? "draft" : normalized;
+    }
+
+    private boolean isLiveProvider() {
+        return aiProps != null && "openai".equalsIgnoreCase(aiProps.provider());
     }
 }

@@ -55,6 +55,7 @@ public class RevisionService {
                 UPDATE workflow_runs
                 SET state = :state,
                     active_revision = :nextRevision,
+                    row_version = row_version + 1,
                     updated_at = now()
                 WHERE id = :runId
                 """)
@@ -65,12 +66,16 @@ public class RevisionService {
 
         Map<String, Object> basePayload = parseJsonMap(run.inputPayloadJson());
         Map<String, Object> priorArtifacts = artifactStore.loadPriorArtifacts(runId, currentRevision);
+        Object priorCritic = priorArtifacts.get("CriticAgent");
+        String normalizedNotes = feedbackNotes == null ? "" : feedbackNotes;
 
         Map<String, Object> revisionInputPayload = new LinkedHashMap<>(basePayload);
         revisionInputPayload.put("revision", nextRevision);
         revisionInputPayload.put("previousRevision", currentRevision);
-        revisionInputPayload.put("reviewerNotes", feedbackNotes == null ? "" : feedbackNotes);
+        revisionInputPayload.put("reviewerNotes", normalizedNotes);
+        revisionInputPayload.put("revisionNotes", normalizedNotes);
         revisionInputPayload.put("requestedBy", actorId);
+        revisionInputPayload.put("previousCriticFeedback", priorCritic == null ? Map.of() : priorCritic);
 
         WorkflowContext ctx = buildContext(run, nextRevision, revisionInputPayload, priorArtifacts);
 
@@ -87,6 +92,7 @@ public class RevisionService {
         jdbcClient.sql("""
                 UPDATE workflow_runs
                 SET state = :state,
+                    row_version = row_version + 1,
                     updated_at = now()
                 WHERE id = :runId
                 """)
