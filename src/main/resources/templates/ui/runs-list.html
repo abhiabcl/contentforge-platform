@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ContentForge Studio — Runs</title>
+    <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+<header class="bg-white border-b border-slate-200 px-4 py-3">
+    <div class="max-w-5xl mx-auto flex items-center justify-between">
+        <h1 class="text-base font-semibold">ContentForge Studio</h1>
+        <span class="text-xs text-slate-500">HITL Pipeline</span>
+    </div>
+</header>
+
+<main class="max-w-5xl mx-auto p-4 space-y-6">
+    <form id="start-run-form"
+          hx-post="/ui/runs/start"
+          hx-swap="none"
+          class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+        <label for="topic-description" class="block text-xs font-semibold uppercase tracking-wide text-slate-600">
+            Start a New Content Run
+        </label>
+        <div class="flex flex-col sm:flex-row gap-2">
+            <input id="topic-description"
+                   type="text"
+                   name="topicDescription"
+                   required
+                   placeholder="Enter topic (e.g., Event-driven telemetry in Spring AI)..."
+                   class="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <select name="contentType" class="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+                <option value="BLOG">BLOG</option>
+                <option value="SOCIAL">SOCIAL</option>
+                <option value="BOTH">BOTH</option>
+            </select>
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50">
+                Start Run
+            </button>
+        </div>
+        <div id="start-feedback" class="hidden rounded-lg border px-3 py-2 text-xs"></div>
+    </form>
+
+    <section class="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-200 text-sm font-semibold">Recent Runs</div>
+        <div th:if="${#lists.isEmpty(runs)}" class="px-4 py-8 text-center text-sm text-slate-500">
+            No workflow runs yet. Start one above to open the workbench.
+        </div>
+        <div th:if="${!#lists.isEmpty(runs)}" class="divide-y divide-slate-100">
+            <a th:each="r : ${runs}"
+               th:href="@{/ui/runs/{id}(id=${r.runId})}"
+               class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50">
+                <div class="min-w-0">
+                    <div class="text-sm font-medium truncate" th:text="${r.topicDescription}">Topic</div>
+                    <div class="text-xs font-mono text-slate-400 truncate" th:text="${r.runId}">uuid</div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0 text-xs">
+                    <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700" th:text="'Rev ' + ${r.activeRevision}">Rev 1</span>
+                    <span class="px-2.5 py-0.5 rounded-full font-semibold"
+                          th:classappend="${r.state == 'PUBLISHED' ? 'bg-emerald-100 text-emerald-700' :
+                                          (r.state == 'PENDING_APPROVAL' ? 'bg-amber-100 text-amber-800' :
+                                          (r.state == 'RUNNING' or r.state == 'CREATED' ? 'bg-blue-100 text-blue-700' : 'bg-slate-200 text-slate-700'))}"
+                          th:text="${r.state}">STATE</span>
+                </div>
+            </a>
+        </div>
+    </section>
+</main>
+
+<script>
+    (function () {
+        const form = document.getElementById('start-run-form');
+        const feedback = document.getElementById('start-feedback');
+        if (!form || !feedback) return;
+
+        function setBusy(busy) {
+            const btn = form.querySelector('button[type="submit"]');
+            if (btn) btn.disabled = busy;
+        }
+
+        function showError(msg) {
+            feedback.textContent = msg;
+            feedback.className = 'rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800';
+            feedback.classList.remove('hidden');
+        }
+
+        form.addEventListener('htmx:beforeRequest', () => {
+            feedback.classList.add('hidden');
+            setBusy(true);
+        });
+
+        form.addEventListener('htmx:afterRequest', (evt) => {
+            const status = evt.detail.xhr?.status ?? 0;
+            if (status < 200 || status >= 300) {
+                setBusy(false);
+                showError(`Could not start run (HTTP ${status || 'network error'}). Check server logs.`);
+            }
+        });
+
+        form.addEventListener('htmx:sendError', () => {
+            setBusy(false);
+            showError('Network error while starting run.');
+        });
+    })();
+</script>
+</body>
+</html>

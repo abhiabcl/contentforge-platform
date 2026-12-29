@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+<div th:fragment="stepRail"
+     id="step-rail"
+     th:attr="hx-get=@{/ui/runs/{id}/fragments/status(id=${status.runId})},
+              hx-trigger=${status.isRunning ? 'every 2s [document.visibilityState === ''visible'']' : 'none'},
+              hx-swap='outerHTML'"
+     class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-4">
+
+    <!-- Header: State + Revision + Heartbeat -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+            <span class="text-sm font-semibold text-slate-900">Pipeline Progress</span>
+            <span class="px-2 py-0.5 text-xs font-medium rounded-full bg-slate-100 text-slate-700"
+                  th:text="'Rev ' + ${status.activeRevision}">Rev 1</span>
+            <span class="px-2.5 py-0.5 text-xs font-semibold rounded-full"
+                  th:classappend="${status.isRunning ? 'bg-blue-100 text-blue-700 animate-pulse' :
+                                  (status.state == 'PENDING_APPROVAL' ? 'bg-amber-100 text-amber-800' :
+                                  (status.state == 'PUBLISHED' ? 'bg-emerald-100 text-emerald-700' :
+                                  (status.state == 'REJECTED' or status.state == 'FAILED' ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-700')))}"
+                  th:text="${status.state}">RUNNING</span>
+        </div>
+        <div class="text-xs text-slate-500 flex items-center gap-3">
+            <span th:text="'Elapsed: ' + ${status.elapsedSeconds} + 's'">Elapsed: 0s</span>
+            <span th:if="${status.isRunning}"
+                  th:text="'Heartbeat: ' + ${status.secondsSinceHeartbeat} + 's ago'">Heartbeat: 0s ago</span>
+            <span th:unless="${status.isRunning}"
+                  th:text="'Updated: ' + ${status.secondsSinceHeartbeat} + 's ago'">Updated: 0s ago</span>
+        </div>
+    </div>
+
+    <!-- Calm long-running notice (shown after ~60s) -->
+    <div th:if="${status.showSlowHint}"
+         class="rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-xs text-blue-800">
+        Still working—long completions over HTTP/1.1 can take up to 3 minutes. You can safely keep this tab open.
+    </div>
+
+    <!-- Steps -->
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div th:each="step : ${status.steps}"
+             class="rounded-lg border p-3 flex flex-col gap-1"
+             th:classappend="${step.status == 'SUCCEEDED' or step.status == 'SUCCESS' ? 'border-emerald-200 bg-emerald-50/40' :
+                             (step.status == 'FAILED' ? 'border-red-200 bg-red-50/40' :
+                             (step.status == 'RUNNING' ? 'border-blue-300 bg-blue-50/40' : 'border-slate-200 bg-slate-50/40'))}">
+            <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="text-sm font-medium text-slate-900 truncate" th:text="${step.stepName}">ResearchAgent</span>
+                    <span th:if="${step.revision != null}"
+                          class="text-[10px] font-mono px-1.5 py-[1px] rounded bg-white/80 border border-slate-200 text-slate-500"
+                          th:text="'r' + ${step.revision}">r1</span>
+                </div>
+                <span class="text-[11px] font-semibold uppercase tracking-wide shrink-0"
+                      th:classappend="${step.status == 'SUCCEEDED' or step.status == 'SUCCESS' ? 'text-emerald-700' :
+                                      (step.status == 'FAILED' ? 'text-red-700' :
+                                      (step.status == 'RUNNING' ? 'text-blue-700' : 'text-slate-500'))}"
+                      th:text="${step.status}">PENDING</span>
+            </div>
+            <div class="text-xs text-slate-600 line-clamp-2"
+                 th:text="${step.modelName != null ? step.modelName : 'Waiting for model...'}">model</div>
+            <div class="text-[11px] text-slate-500 flex justify-between">
+                <span th:text="${step.latencyMs != null ? step.latencyMs + ' ms' : '—'}">—</span>
+                <span th:if="${step.errorCode != null}" class="text-red-600 font-medium" th:text="${step.errorCode}">ERR</span>
+            </div>
+        </div>
+    </div>
+</div>
+</body>
+</html>

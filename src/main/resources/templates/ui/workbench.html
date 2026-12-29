@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title th:text="'Workbench · ' + ${thread.topicDescription}">Workbench</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+<div class="max-w-5xl mx-auto px-4 py-6 space-y-6">
+
+    <!-- Header -->
+    <header class="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-5 py-4 shadow-sm">
+        <div class="space-y-1 min-w-0">
+            <div class="flex items-center gap-2">
+                <a href="/ui/runs" class="text-xs font-medium text-slate-500 hover:text-slate-800">← Runs</a>
+                <span class="text-slate-300">/</span>
+                <span class="text-xs font-mono text-slate-500" th:text="${thread.runId}">run-id</span>
+            </div>
+            <h1 class="text-lg font-semibold text-slate-900 truncate" th:text="${thread.topicDescription}">Topic</h1>
+        </div>
+        <div class="flex items-center gap-2">
+            <span id="header-rev-badge"
+                  class="px-2.5 py-1 text-xs font-medium rounded-full bg-slate-100 text-slate-700"
+                  th:text="'Rev ' + ${thread.activeRevision}">Rev 1</span>
+            <span id="header-state-badge"
+                  class="px-2.5 py-1 text-xs font-semibold rounded-full bg-slate-200 text-slate-700"
+                  th:text="${thread.state}">CREATED</span>
+        </div>
+    </header>
+
+    <!-- Pipeline Step Rail -->
+    <div th:replace="~{ui/fragments/step-rail :: stepRail}"></div>
+
+    <!-- Thread Fragment (matches UiController: "ui/workbench :: thread") -->
+    <section th:fragment="thread"
+             id="chat-thread"
+             class="space-y-3">
+        <div th:if="${#lists.isEmpty(thread.messages)}"
+             class="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+            No thread entries yet.
+        </div>
+        <div th:each="msg : ${thread.messages}"
+             class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-2">
+            <div class="flex items-center justify-between gap-2 text-xs text-slate-500">
+                <span class="font-semibold text-slate-900" th:text="${msg.title}">Message</span>
+                <span th:text="${msg.meta}">Meta</span>
+            </div>
+            <div class="text-sm text-slate-800 whitespace-pre-wrap" th:text="${msg.bodyMarkdown}">Body</div>
+            <div th:if="${msg.socialCopy != null}"
+                 class="rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-xs text-slate-700 whitespace-pre-wrap"
+                 th:text="${msg.socialCopy}">Social copy</div>
+            <div th:if="${msg.footerNote != null}"
+                 class="text-[11px] text-slate-400"
+                 th:text="${msg.footerNote}">Footer</div>
+        </div>
+    </section>
+
+    <!-- Decision Footer -->
+    <footer id="decision-footer"
+            th:classappend="${thread.state != 'PENDING_APPROVAL'} ? 'hidden' : ''"
+            class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+        <div id="decision-feedback" class="min-h-[1rem]" aria-live="polite"></div>
+
+        <form id="decision-form"
+              th:attr="data-run-id=${thread.runId}"
+              th:action="@{/ui/runs/{id}/decisions(id=${thread.runId})}"
+              method="post"
+              th:hx-post="@{/ui/runs/{id}/decisions(id=${thread.runId})}"
+              hx-swap="none"
+              class="space-y-3">
+            <input type="hidden" name="expectedRevision" th:value="${thread.activeRevision}">
+            <input type="hidden" name="actorId" value="reviewer-ui">
+
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <label class="flex items-center gap-2">
+                    <span>Publish target</span>
+                    <select name="platform"
+                            class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800">
+                        <option value="MOCK_BLOG" selected>MOCK_BLOG</option>
+                        <option value="GHOST">GHOST</option>
+                    </select>
+                </label>
+                <span id="expected-rev-label"
+                      class="font-mono text-[11px] text-slate-400"
+                      th:text="'expectedRevision=' + ${thread.activeRevision}">expectedRevision=2</span>
+            </div>
+
+            <textarea id="revision-notes"
+                      name="notes"
+                      rows="3"
+                      placeholder="Optional reviewer notes or revision instructions..."
+                      class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-400"></textarea>
+
+            <div class="flex flex-wrap items-center justify-end gap-2">
+                <button type="submit" name="action" value="REJECT"
+                        class="px-3.5 py-2 text-sm font-medium rounded-lg border border-rose-300 text-rose-700 hover:bg-rose-50 disabled:opacity-50">
+                    Reject
+                </button>
+                <button type="submit" name="action" value="REQUEST_CHANGES"
+                        class="px-3.5 py-2 text-sm font-medium rounded-lg border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-50">
+                    Request Changes
+                </button>
+                <button type="submit" name="action" value="APPROVE"
+                        class="px-4 py-2 text-sm font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50">
+                    Approve &amp; Publish
+                </button>
+            </div>
+        </form>
+    </footer>
+</div>
+
+<script>
+    (function () {
+        const storageKey = `cf-notes:${location.pathname}`;
+        const badgeClasses = {
+            RUNNING: ['bg-blue-100', 'text-blue-700'],
+            CREATED: ['bg-blue-100', 'text-blue-700'],
+            PENDING_APPROVAL: ['bg-amber-100', 'text-amber-800'],
+            PUBLISHED: ['bg-emerald-100', 'text-emerald-700'],
+            REJECTED: ['bg-rose-100', 'text-rose-700']
+        };
+        const allBadgeClasses = [
+            'bg-blue-100', 'text-blue-700',
+            'bg-amber-100', 'text-amber-800',
+            'bg-emerald-100', 'text-emerald-700',
+            'bg-rose-100', 'text-rose-700',
+            'bg-slate-200', 'text-slate-700'
+        ];
+        let reenableTimer = null;
+        let currentIdempotencyKey = newIdempotencyKey();
+
+        function newIdempotencyKey() {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+                return `ui-${window.crypto.randomUUID()}`;
+            }
+            return `ui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        }
+
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replaceAll('&', '&amp;')
+                .replaceAll('<', '&lt;')
+                .replaceAll('>', '&gt;')
+                .replaceAll('"', '&quot;')
+                .replaceAll("'", '&#39;');
+        }
+
+        function bindNotes() {
+            const notesInput = document.getElementById('revision-notes');
+            if (!notesInput) return;
+            const saved = sessionStorage.getItem(storageKey);
+            if (saved && !notesInput.value) notesInput.value = saved;
+            if (!notesInput.dataset.bound) {
+                notesInput.dataset.bound = '1';
+                notesInput.addEventListener('input', () => sessionStorage.setItem(storageKey, notesInput.value));
+            }
+        }
+
+        function setButtonsDisabled(disabled) {
+            const form = document.getElementById('decision-form');
+            if (!form) return;
+            form.querySelectorAll('button[type="submit"]').forEach((btn) => {
+                btn.disabled = disabled;
+            });
+            if (reenableTimer) {
+                clearTimeout(reenableTimer);
+                reenableTimer = null;
+            }
+            if (disabled) {
+                reenableTimer = setTimeout(() => {
+                    form.querySelectorAll('button[type="submit"]').forEach((btn) => {
+                        btn.disabled = false;
+                    });
+                }, 15000);
+            }
+        }
+
+        function applyRevision(rev) {
+            if (rev === null || rev === undefined || Number.isNaN(Number(rev))) return;
+            const revNum = Number(rev);
+            const form = document.getElementById('decision-form');
+            if (form) {
+                const input = form.querySelector('input[name="expectedRevision"]');
+                if (input) input.value = String(revNum);
+            }
+            const label = document.getElementById('expected-rev-label');
+            if (label) label.textContent = `expectedRevision=${revNum}`;
+            const headerRev = document.getElementById('header-rev-badge');
+            if (headerRev) headerRev.textContent = `Rev ${revNum}`;
+        }
+
+        function applyStateBadge(state) {
+            const badge = document.getElementById('header-state-badge');
+            if (!badge || !state) return;
+            badge.textContent = state;
+            badge.classList.remove(...allBadgeClasses);
+            badge.classList.add(...(badgeClasses[state] || ['bg-slate-200', 'text-slate-700']));
+            const footer = document.getElementById('decision-footer');
+            if (footer) {
+                footer.classList.toggle('hidden', state !== 'PENDING_APPROVAL');
+            }
+        }
+
+        function extractConflictMetaFromHtml(htmlText) {
+            const doc = new DOMParser().parseFromString(htmlText || '', 'text/html');
+            const el = doc.querySelector('[data-active-revision]');
+            if (!el) return null;
+
+            const revRaw = el.getAttribute('data-active-revision');
+            const rev = revRaw !== null && revRaw !== '' ? Number(revRaw) : null;
+            const state = el.getAttribute('data-state') || null;
+            return {
+                activeRevision: Number.isFinite(rev) && rev >= 0 ? rev : null,
+                state
+            };
+        }
+
+        function bindReloadButton(fallbackRevision) {
+            const reloadBtn = document.getElementById('reload-latest-revision-btn');
+            if (reloadBtn && !reloadBtn.dataset.bound) {
+                reloadBtn.dataset.bound = '1';
+                reloadBtn.addEventListener('click', () => reloadRunState(fallbackRevision));
+            }
+        }
+
+        function renderConflictBanner(payload, fallbackText) {
+            const feedback = document.getElementById('decision-feedback');
+            if (!feedback) return;
+
+            const latestRev = payload && payload.activeRevision != null ? Number(payload.activeRevision) : null;
+            const latestState = payload && payload.state ? String(payload.state) : 'updated';
+            const msg = (payload && (payload.message || payload.error))
+                || fallbackText
+                || 'This run changed since you loaded it.';
+
+            feedback.innerHTML = `
+                <div class='rounded-lg bg-amber-50 border border-amber-300 px-3 py-2 text-xs text-amber-900 flex items-center justify-between gap-3'
+                     data-active-revision='${latestRev ?? ''}'
+                     data-state='${escapeHtml(latestState)}'>
+                  <div>
+                    <strong>Revision conflict (409):</strong> ${escapeHtml(msg)}
+                    ${latestRev !== null ? `<span>(Latest: rev ${latestRev}, ${escapeHtml(latestState)})</span>` : ''}
+                  </div>
+                  <button type='button'
+                          id='reload-latest-revision-btn'
+                          class='shrink-0 rounded bg-amber-900 px-2.5 py-1 text-white font-medium hover:bg-amber-800'>
+                    Reload latest
+                  </button>
+                </div>
+            `;
+            bindReloadButton(latestRev);
+        }
+
+        async function reloadRunState(knownRevision) {
+            const form = document.getElementById('decision-form');
+            const feedback = document.getElementById('decision-feedback');
+            const runId = form?.dataset.runId;
+            if (!runId) return;
+
+            const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`, {
+                headers: { 'Accept': 'application/json' }
+            });
+            if (!res.ok) {
+                if (feedback) {
+                    feedback.innerHTML = `<div class="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800">Could not reload run state (HTTP ${res.status}).</div>`;
+                }
+                return;
+            }
+
+            const run = await res.json();
+            const rev = run.activeRevision ?? knownRevision;
+            applyRevision(rev);
+            if (run.state) applyStateBadge(run.state);
+
+            // Rotate key so the next submission after conflict reload does not collide
+            currentIdempotencyKey = newIdempotencyKey();
+
+            htmx.ajax('GET', `/ui/runs/${runId}/fragments/status`, { target: '#step-rail', swap: 'outerHTML' });
+            htmx.ajax('GET', `/ui/runs/${runId}/fragments/thread`, { target: '#chat-thread', swap: 'outerHTML' });
+
+            if (feedback) {
+                feedback.innerHTML = `
+                    <div class="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900">
+                        Reloaded latest state (rev ${escapeHtml(String(rev))}, ${escapeHtml(String(run.state || ''))}). Review and resubmit.
+                    </div>
+                `;
+            }
+            setButtonsDisabled(false);
+        }
+
+        bindNotes();
+        applyStateBadge(document.getElementById('header-state-badge')?.textContent?.trim());
+
+        document.body.addEventListener('htmx:beforeRequest', (evt) => {
+            const form = document.getElementById('decision-form');
+            const sourceForm = evt.detail.elt?.closest ? evt.detail.elt.closest('#decision-form') : null;
+            if (form && sourceForm === form) {
+                setButtonsDisabled(true);
+            }
+        });
+
+        document.body.addEventListener('htmx:configRequest', (evt) => {
+            const form = document.getElementById('decision-form');
+            const sourceForm = evt.detail.elt?.closest ? evt.detail.elt.closest('#decision-form') : null;
+            if (form && sourceForm === form) {
+                evt.detail.headers['Idempotency-Key'] = currentIdempotencyKey;
+                const triggeringEl = evt.detail.triggeringElt;
+                if (triggeringEl && form.contains(triggeringEl) && triggeringEl.name) {
+                    evt.detail.parameters[triggeringEl.name] = triggeringEl.value;
+                }
+            }
+        });
+
+        document.body.addEventListener('decisionRecorded', (evt) => {
+            const detail = evt.detail || {};
+            const form = document.getElementById('decision-form');
+            const notesInput = document.getElementById('revision-notes');
+            const feedback = document.getElementById('decision-feedback');
+
+            if (notesInput) notesInput.value = '';
+            if (feedback) feedback.innerHTML = '';
+            sessionStorage.removeItem(storageKey);
+            currentIdempotencyKey = newIdempotencyKey();
+
+            if (detail.activeRevision !== undefined) {
+                applyRevision(detail.activeRevision);
+            }
+            if (detail.state) {
+                applyStateBadge(detail.state);
+            }
+
+            const runId = form?.dataset.runId;
+            if (runId) {
+                htmx.ajax('GET', `/ui/runs/${runId}/fragments/status`, { target: '#step-rail', swap: 'outerHTML' });
+                htmx.ajax('GET', `/ui/runs/${runId}/fragments/thread`, { target: '#chat-thread', swap: 'outerHTML' });
+            }
+        });
+
+        document.body.addEventListener('htmx:responseError', (evt) => {
+            const xhr = evt.detail.xhr;
+            const form = document.getElementById('decision-form');
+            const sourceForm = evt.detail.elt?.closest ? evt.detail.elt.closest('#decision-form') : null;
+            if (!xhr || !form || sourceForm !== form) return;
+
+            setButtonsDisabled(false);
+
+            if (xhr.status === 409) {
+                const contentType = xhr.getResponseHeader('Content-Type') || '';
+                const feedback = document.getElementById('decision-feedback');
+                if (contentType.includes('text/html') && feedback) {
+                    feedback.innerHTML = xhr.responseText;
+                    const meta = extractConflictMetaFromHtml(xhr.responseText);
+                    bindReloadButton(meta ? meta.activeRevision : null);
+                    return;
+                }
+                let payload = null;
+                try {
+                    payload = JSON.parse(xhr.responseText);
+                } catch (_) {
+                    payload = null;
+                }
+                renderConflictBanner(payload, xhr.responseText);
+                return;
+            }
+
+            const feedback = document.getElementById('decision-feedback');
+            if (feedback) {
+                feedback.innerHTML = `<div class="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800">Request failed (${xhr.status}): ${escapeHtml(xhr.responseText)}</div>`;
+            }
+        });
+
+        document.body.addEventListener('htmx:afterRequest', (evt) => {
+            const form = document.getElementById('decision-form');
+            const sourceForm = evt.detail.elt?.closest ? evt.detail.elt.closest('#decision-form') : null;
+            if (!form || sourceForm !== form) return;
+
+            const status = evt.detail.xhr?.status ?? 0;
+            if (status < 200 || status >= 300) {
+                setButtonsDisabled(false);
+            }
+        });
+
+        document.body.addEventListener('htmx:afterSwap', (evt) => {
+            if (evt.detail.target?.id === 'chat-thread') {
+                bindNotes();
+            }
+            if (evt.detail.target?.id === 'step-rail') {
+                setButtonsDisabled(false);
+            }
+        });
+    })();
+</script>
+</body>
+</html>

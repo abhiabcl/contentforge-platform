@@ -64,3 +64,19 @@ SELECT pg_terminate_backend(22132);
 curl -sS -X POST http://localhost:8080/api/runs \
   -H "Content-Type: application/json" \
   -d '{"topicDescription":"Event-driven telemetry in Spring AI","contentType":"BOTH"}
+
+curl -i -s -X POST "http://localhost:8080/ui/runs/${RUN_ID}/decisions" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data-urlencode "action=APPROVE" \
+  --data-urlencode "notes=smoke test"
+
+curl -i -s -X POST "http://localhost:8080/ui/runs/${RUN_ID}/decisions" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data-urlencode "action=REQUEST_CHANGES" \
+  --data-urlencode "notes="
+
+curl -i -s -X POST "http://localhost:8080/ui/runs/${RUN_ID}/decisions" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  -H "X-Actor-Id: reviewer-1" \
+  --data-urlencode "action=APPROVE"
+
