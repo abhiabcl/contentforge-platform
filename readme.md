@@ -145,3 +145,65 @@ Follow this sequence for every phase below so existing invariants stay intact:
   - Gate `pgvector` and `voice_embedding` behind explicit Flyway profiles or capability checks so `editor_db` and staging/prod schemas stay aligned.
   - Propagate OpenTelemetry trace/span IDs across HTTP, `PipelineRunner`, `ExecutionTelemetryService`, and `PublishingService`; alert on stuck `LEASED` counts, `409` spikes, and `FAILED` telemetry anomalies.
 - **Acceptance criteria:** Schema migrates cleanly with and without `pgvector`; budget caps return explicit errors; traces correlate API requests to `agent_executions` and `publish_attempts`.
+
+---
+
+## Live Mode (OpenRouter), Transport & Local Profile Hardening
+
+### Added Components & Responsibilities
+
+- **`ChatClientConfig`:** Configures HTTP/1.1 transport (`RestClientCustomizer` + `JdkClientHttpRequestFactory` with read/call timeouts and correlation interceptors), agent-specific `ChatClient` beans (`researchChatClient`, `writerChatClient`, `criticChatClient`), and profile-isolated fallback wiring.
+- **`StructuredLlmGateway`:** Executes structured LLM calls, propagates `StepContext` correlation metadata (`X-Correlation-Id`, `X-Run-Id`, `X-Step-Name`), logs model slugs, and records execution telemetry into `LlmTelemetrySink`.
+- **`LlmTelemetrySink`:** Thread-safe `(runId, revision, stepName)` store (`record(...)`, `consume(...)`, `clearRun(...)`) capturing `RecordedTelemetry` (`modelName`, `tokensIn`, `tokensOut`, `costUsd`, `latencyMs`).
+
+### Applied Fixes & Guardrails (Do Not Regress)
+
+- **Profile isolation (`local` vs. `live`):** Gate `openai` `ChatClient` beans behind `@Profile("!local")` and `@ConditionalOnProperty(name = "contentforge.ai.provider", havingValue = "openai")`. Keep `local` stub `ChatModel` fallback strictly on `@Profile("local")` (never `matchIfMissing = true` on `openai`) so `ChatClientAutoConfiguration` boots offline without making outbound OpenRouter calls.
+- **Model configuration:** `contentforge.ai.models.critic` updated to `nvidia/nemotron-3.5-super-vl:free` (replacing the 404 slug `nvidia/nemotron-3-ultra-550b-a55b:free`).
+- **HTTP/1.1 transport:** Enforce HTTP/1.1 via `RestClientCustomizer` / `JdkClientHttpRequestFactory` with `ClientHttpRequestInterceptor` correlation logging to avoid ~70s HTTP/2 `RST_STREAM` resets in `WriterAgent`.
+- **Database column sizing:** `agent_executions.model_name` sized to `VARCHAR(120)` and `error_code` to `VARCHAR(80)`.
+- **OpenRouter telemetry caveat:** `LlmTelemetrySink.record(...)` currently defaults `costUsd` to `BigDecimal.ZERO` until live generation-cost lookup is wired.
+
+---
+
+## Live Mode (OpenRouter), Transport & Local Profile Hardening
+
+### Added Components & Responsibilities
+
+- **`ChatClientConfig`:** Configures HTTP/1.1 transport (`RestClientCustomizer` + `JdkClientHttpRequestFactory` with read/call timeouts and correlation interceptors), agent-specific `ChatClient` beans (`researchChatClient`, `writerChatClient`, `criticChatClient`), and profile-isolated fallback wiring.
+- **`StructuredLlmGateway`:** Executes structured LLM calls, propagates `StepContext` correlation metadata (`X-Correlation-Id`, `X-Run-Id`, `X-Step-Name`), logs model slugs, and records execution telemetry into `LlmTelemetrySink`.
+- **`LlmTelemetrySink`:** Thread-safe `(runId, revision, stepName)` store (`record(...)`, `consume(...)`, `clearRun(...)`) capturing `RecordedTelemetry` (`modelName`, `tokensIn`, `tokensOut`, `costUsd`, `latencyMs`).
+
+### Applied Fixes & Guardrails (Do Not Regress)
+
+- **Profile isolation (`local` vs. `live`):** Gate `openai` `ChatClient` beans behind `@Profile("!local")` and `@ConditionalOnProperty(name = "contentforge.ai.provider", havingValue = "openai")`. Keep `local` stub `ChatModel` fallback strictly on `@Profile("local")` (never `matchIfMissing = true` on `openai`) so `ChatClientAutoConfiguration` boots offline without making outbound OpenRouter calls.
+- **Model configuration:** `contentforge.ai.models.critic` updated to `nvidia/nemotron-3.5-super-vl:free` (replacing the 404 slug `nvidia/nemotron-3-ultra-550b-a55b:free`).
+- **HTTP/1.1 transport:** Enforce HTTP/1.1 via `RestClientCustomizer` / `JdkClientHttpRequestFactory` with `ClientHttpRequestInterceptor` correlation logging to avoid ~70s HTTP/2 `RST_STREAM` resets in `WriterAgent`.
+- **Database column sizing:** `agent_executions.model_name` sized to `VARCHAR(120)` and `error_code` to `VARCHAR(80)`.
+- **OpenRouter telemetry caveat:** `LlmTelemetrySink.record(...)` currently defaults `costUsd` to `BigDecimal.ZERO` until live generation-cost lookup is wired.
+
+### Pending / Updated Implementation Details (Agent Handoff)
+
+- **`ChatClientConfig.buildAgentChatClient`:** Fix the `defaultOptions(...)` type mismatch in Spring AI 2.1.1 (pass `OpenAiChatOptions` or builder matching the exact overload so `./mvnw -DskipTests test-compile` passes), remove any duplicate `researchChatClient` definitions, and ensure local mode does not fail with `IllegalStateException: No CallAdvisors available to execute`.
+- **`StructuredLlmGateway.recordTelemetryIfPresent`:** Replace the placeholder comment with `telemetrySink.record(ctx.runId(), ctx.revision(), ctx.stepName(), result)` (with null guards) and fix `[LLM] start` / `[LLM] failed` logging so `model=` prints the model slug rather than the prompt text.
+- **`PipelineRunner` telemetry & retries:** Audit lines around `telemetrySink.consume(...)` so intermediate retries do not drain telemetry before final `FAILED` or completed `agent_executions` writes (avoiding premature `DEFAULT_MODEL = "deterministic-or-spring-ai"` fallbacks).
+- **`WriterAgent` & `workflow_artifacts` hydration:** Fix deserialization/lookup of `ResearchOutput` from `workflow_artifacts` (checking wrapper keys, field names, and `revision <= ?` ordering) so prompts receive the real topic and sources instead of `ResearchOutput[topic=No topic provided, sources=[]]`.
+
+### Configuration & Environment Reference
+
+```properties
+# application-live.properties (reference shape; keep secrets out of git)
+contentforge.ai.provider=openai
+contentforge.ai.models.research=<openrouter-research-slug>
+contentforge.ai.models.writer=<openrouter-writer-slug>
+contentforge.ai.models.critic=nvidia/nemotron-3.5-super-vl:free
+contentforge.ai.connect-timeout=15s
+contentforge.ai.read-timeout=180s
+contentforge.ai.call-timeout=240s
+contentforge.ai.force-http1=true
+spring.ai.openai.base-url=[https://openrouter.ai/api](https://openrouter.ai/api)
+spring.ai.openai.api-key=${OPENROUTER_API_KEY}
+
+# application-local.properties (offline / no live LLM calls)
+contentforge.ai.provider=local
+spring.ai.openai.chat.enabled=false
