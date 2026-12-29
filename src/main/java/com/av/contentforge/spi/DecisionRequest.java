@@ -1,4 +1,9 @@
 package com.av.contentforge.spi;
 
-public class DecisionRequest {
-}
+public record DecisionRequest(
+        String action,
+        String actorId,
+        String notes,
+        String platform,
+        Integer expectedRevision
+) {}

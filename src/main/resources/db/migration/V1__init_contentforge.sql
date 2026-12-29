@@ -1,4 +1,4 @@
-CREATE EXTENSION IF NOT EXISTS vector;
+-- CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- ShedLock (Apache 2.0 distributed lock table)
@@ -84,6 +84,7 @@ CREATE TABLE agent_executions (
                                   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                                   run_id UUID NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
                                   step_name VARCHAR(80) NOT NULL,
+                                  revision VARCHAR(80) NOT NULL,
                                   attempt INT NOT NULL,
                                   model_name VARCHAR(120),
                                   tokens_in INT NOT NULL DEFAULT 0,

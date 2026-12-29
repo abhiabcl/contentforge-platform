@@ -31,3 +31,8 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### env local only
+.env
+.env.local
+*.env.local

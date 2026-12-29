@@ -4,13 +4,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.HexFormat;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
+import java.util.*;
+
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 @Component
 public class ArtifactStore {
@@ -70,6 +68,63 @@ public class ArtifactStore {
             }
         }
         return result;
+    }
+
+    @Transactional
+    public UUID saveImmutableWithLineage(
+            UUID runId,
+            String stepName,
+            int revision,
+            String schemaVersion,
+            Object output,
+            UUID parentArtifactId,
+            Integer sourceRevision,
+            String feedbackNotes
+    ) throws Exception {
+        UUID artifactId = UUID.randomUUID();
+        String json = mapper.writeValueAsString(output);
+
+        java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String sha256 = java.util.HexFormat.of().formatHex(hash);
+
+        jdbc.sql("""
+        INSERT INTO workflow_artifacts (
+            id, run_id, step_name, revision, schema_version,
+            parent_artifact_id, source_revision, feedback_notes, payload, sha256
+        ) VALUES (
+            :id, :runId, :stepName, :revision, :schemaVersion,
+            :parentArtifactId, :sourceRevision, :feedbackNotes, CAST(:payload AS jsonb), :sha256
+        )
+        """)
+                .param("id", artifactId)
+                .param("runId", runId)
+                .param("stepName", stepName)
+                .param("revision", revision)
+                .param("schemaVersion", schemaVersion)
+                .param("parentArtifactId", parentArtifactId)
+                .param("sourceRevision", sourceRevision)
+                .param("feedbackNotes", feedbackNotes)
+                .param("payload", json)
+                .param("sha256", sha256)
+                .update();
+
+        return artifactId;
+    }
+
+    public Optional<UUID> findLatestArtifactId(UUID runId, int revision, String stepName) {
+        return jdbc.sql("""
+        SELECT id
+        FROM public.workflow_artifacts
+        WHERE run_id = :runId AND revision = :revision AND step_name = :stepName
+        ORDER BY created_at DESC
+        LIMIT 1
+        """)
+                .param("runId", runId)
+                .param("revision", revision)
+                .param("stepName", stepName)
+                .query(UUID.class)
+                .optional();
     }
 
     private static String sha256Hex(String input) throws Exception {
