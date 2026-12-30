@@ -12,6 +12,7 @@ Current agent flow:
 POST /api/runs
   -> persist CREATED run and queue bounded background work
   -> ResearchAgent -> WriterAgent -> CriticAgent
+       -> WriterAgent emits per-platform drafts using saved generation profiles
   -> PENDING_APPROVAL
   -> POST /api/runs/{runId}/decisions
        -> REQUEST_CHANGES: claim a revision, run WriterAgent -> CriticAgent, return to review
@@ -38,7 +39,9 @@ Browser / API client
           /    |     \
  Research  Writer  Critic
     |        |       |
-    +-- StructuredLlmGateway -- Spring AI / configured provider
+    +-- StructuredLlmGateway -- versioned runtime client registry -- OpenAI-compatible API
+                                      |
+                           encrypted LLM config versions
                 |
          ArtifactStore + execution telemetry
                 |
@@ -56,7 +59,9 @@ Browser / API client
 - **Agent SPI** (`spi`): typed `AgentStep<I,O>` and publisher contracts; implementations should depend on these contracts rather than concrete adapters.
 - **Agents** (`agents`): content generation and review; no direct persistence or HTTP controller responsibilities.
 - **AI integration** (`ai`, `config`): model/client setup, structured calls, timeouts, retry policy, correlation, and LLM telemetry.
-- **Publishing** (`publishers`): adapter selection and publish attempt persistence.
+- **LLM settings** (`LlmSettingsController`, `LlmSettingsService`, `LlmRuntimeClientRegistry`): global OpenAI-compatible endpoint, encrypted credential, per-role models, generation options, retry/timeout settings, and revision/cost budgets.
+- **Publishing** (`publishers`): X, LinkedIn, WordPress, Ghost, and mock adapters; bounded parallel dispatch; per-destination leases and attempt persistence.
+- **Publisher configuration** (`PublisherConfigurationService`): app-wide platform profiles, generation constraints, API metadata, encrypted credentials, and available adapter status.
 - **Database**: PostgreSQL JSONB and Flyway migrations. Runtime schema is validated by Hibernate, not generated from entities.
 
 ## LLD — implementation notes and invariants
@@ -67,6 +72,9 @@ Browser / API client
 - The executor propagates MDC values to worker threads and waits for active tasks during orderly shutdown.
 - LLM calls must not hold a database transaction or row lock. `PipelineRunner` performs agent execution first, then writes its artifact and successful execution record together in a short transaction.
 - State-changing decisions use `SELECT ... FOR UPDATE`, expected-revision checks, and idempotency records. Keep state transitions centralized in `RunState`/`PipelineRunner`.
+- Persisted legacy state `FAILED` is interpreted as `FAILED_TERMINAL`; new failure paths must write the enum-backed state name. Flyway V8 normalizes existing rows.
+- Deletion from Recent Runs uses `RunDeletionService`, locks the run row, and refuses while `CREATED`, `RUNNING`, `SCHEDULED`, or `PUBLISHING`. `workflow_runs` cascades to its dependent rows; `llm_usage_audit` is explicitly removed and has a database cascade constraint.
+- Deleting a run removes local workflow history only. It cannot retract content already published to an external system.
 - Executor limits are per application instance. Size aggregate concurrency against provider quotas and PostgreSQL pool capacity; this is not cross-instance coordination.
 
 ### Artifacts, revisions, and audit
@@ -74,6 +82,15 @@ Browser / API client
 - `ArtifactStore` persists JSONB artifacts with schema version, SHA-256, revision, and optional lineage.
 - Artifacts are append-only and unique by `(run_id, step_name, revision)`. Do not update an existing artifact to represent a new revision.
 - `WorkflowContext.priorArtifacts` carries previous output into later agent steps. Keep workflow inputs separate from generated artifacts.
+- Selected destinations and prompt-safe platform profiles are snapshotted in the run input and `workflow_runs.target_platforms`; revisions reuse that snapshot so config edits do not silently change an in-progress run.
+- A run snapshots the active LLM configuration version and revision budget at creation. `llm_configuration_versions` is append-only; each revision resolves that exact version, so saving settings affects new runs without restarting the service or changing in-flight/existing runs. Runtime ChatClients are cached by immutable version and role with a bounded cache.
+- LLM API credentials are encrypted with AES-GCM in `llm_configuration_versions.encrypted_api_key`; set `LLM_CREDENTIALS_ENCRYPTION_KEY` to a base64-encoded 32-byte key. Never log or render the credential. The settings page is global and must be protected by deployment access controls because the application has no built-in authentication.
+- A connection test performs a real provider request and can incur usage charges. Model and endpoint support is limited to OpenAI-compatible chat-completions APIs.
+- `WriterOutput.platformPosts` contains one tailored draft per selected platform. Configured maximums are enforced as Unicode code-point limits; real adapters must additionally enforce provider-native length/format rules.
+- Approval publishes every selected destination concurrently through a bounded executor. Each provider call runs outside a database transaction; `publish_attempts` uses a per-run/platform idempotency key and lease to prevent concurrent duplicate attempts.
+- Failed or partially failed publishing can be retried through `POST /api/runs/{runId}/publish/retry`. A process crash after a provider accepts a post but before the result is persisted can still result in a duplicate on retry where the provider offers no idempotency support.
+- `PublisherCredentialStore` is the credential-source boundary. The current implementation stores AES-GCM ciphertext in `publisher_configs.credential_ciphertext`; the 32-byte encryption key is supplied through `PUBLISHER_CREDENTIALS_ENCRYPTION_KEY`, never the database or source control.
+- X and LinkedIn use manually provisioned OAuth access tokens; interactive OAuth authorization and refresh are not implemented. WordPress uses an application password and Ghost uses an Admin API key. Image/video uploads and other media-specific API features are not included.
 - `approval_events` records reviewer decisions at the revision actually reviewed.
 - Add additive Flyway migrations for schema changes. Do not edit deployed migrations or clear `flyway_schema_history`.
 
@@ -98,9 +115,16 @@ Browser / API client
 
 - Tenant and brand selection currently use default values in `WorkflowController`; this is not tenant isolation or an authorization system.
 - The worker queue is in memory; startup recovery and distributed scheduling are not implemented.
-- `PublishingService` currently calls its adapter within its transactional method. A production network publisher should move the external side effect behind a durable lease/outbox boundary before relying on long network calls or multiple instances.
 - LLM estimated cost remains zero unless the provider supplies an explicit value; do not treat it as provider-billed cost without reconciliation.
+- The optional maximum-run-cost field is persisted and snapshotted but is not enforced yet: current telemetry records token counts, not reliable provider pricing. Do not rely on it as a spending cap.
 - Exposed Actuator metrics may reveal operational data; protect the management interface at the deployment/network layer.
+- Publisher configuration and credentials are app-wide because the current application has no authenticated tenant/user settings boundary. Protect the settings page and workflow approval/retry APIs behind an authenticated gateway before deployment; never expose them to untrusted users.
+- LLM configuration and credentials are also app-wide and require the same deployment-layer access protection. Older configuration versions depend on retaining the same decryption key until no runs reference them.
+- OAuth tokens are manually entered and do not refresh automatically. X length enforcement remains subject to X's weighted character rules; the API is the final authority.
+- Leases recover after expiry only when a retry request is made; there is no scheduled outbox worker or automatic startup recovery yet.
+- Adapter HTTP tests use mocked provider responses. The current test context does not apply Flyway migrations or verify behavior with live provider accounts; validate both against the deployment PostgreSQL version and provider-approved test accounts before production.
+- Define encryption-key rotation/recovery procedures before storing production credentials. `PUBLISHER_CREDENTIALS_ENCRYPTION_KEY` is external to the database, and losing it makes existing ciphertext unrecoverable.
+- Follow-up publisher work includes interactive OAuth/token refresh, automatic outbox recovery and provider-specific retry/backoff, X weighted character validation, media uploads, and tenant-scoped publisher configuration.
 
 ## Safe change checklist
 

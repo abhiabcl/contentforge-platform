@@ -1,9 +1,15 @@
 package com.av.contentforge.ui;
 
+import com.av.contentforge.orchestrator.RunDeletionService;
+import com.av.contentforge.orchestrator.RunDeletionService.RunDeletionNotAllowedException;
+import com.av.contentforge.publishers.PublisherConfigurationService;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -17,6 +23,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.servlet.mvc.support.RedirectAttributes;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
@@ -25,18 +32,25 @@ import org.springframework.web.client.RestClientResponseException;
 @Controller
 @RequestMapping("/ui")
 public class UiController {
+    private static final Logger log = LoggerFactory.getLogger(UiController.class);
 
     private final UiRunQueryService queryService;
+    private final RunDeletionService runDeletionService;
+    private final PublisherConfigurationService publisherConfigurationService;
     private final RestClient apiClient;
 
     public UiController(
             UiRunQueryService queryService,
+            RunDeletionService runDeletionService,
+            PublisherConfigurationService publisherConfigurationService,
             RestClient.Builder restClientBuilder,
             @Value("${server.port:8080}") int serverPort,
             @Value("${contentforge.ui.connect-timeout:10s}") Duration connectTimeout,
             @Value("${contentforge.ai.call-timeout:240s}") Duration readTimeout
     ) {
         this.queryService = queryService;
+        this.runDeletionService = runDeletionService;
+        this.publisherConfigurationService = publisherConfigurationService;
 
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout((int) Math.max(1000L, connectTimeout.toMillis()));
@@ -51,20 +65,133 @@ public class UiController {
     @GetMapping("/runs")
     public String runsList(Model model) {
         model.addAttribute("runs", queryService.listRecentRuns(30));
+        model.addAttribute("publishers", publisherConfigurationService.listEnabledForGeneration());
         return "ui/runs-list";
+    }
+
+    @GetMapping("/publishers")
+    public String publishers(Model model) {
+        model.addAttribute("publishers", publisherConfigurationService.listAll());
+        return "ui/publishers";
+    }
+
+    @PostMapping("/publishers/{platform}")
+    public String updatePublisher(
+            @PathVariable String platform,
+            @RequestParam(defaultValue = "false") boolean enabled,
+            @RequestParam int maxCharacters,
+            @RequestParam String contentType,
+            @RequestParam String authType,
+            @RequestParam(required = false) String requiredScopes,
+            @RequestParam(required = false) String apiBaseUrl,
+            @RequestParam(required = false) String credentialSecretRef,
+            @RequestParam(required = false) String generationInstructions,
+            @RequestParam(required = false) String accessToken,
+            @RequestParam(required = false) String authorUrn,
+            @RequestParam(required = false) String username,
+            @RequestParam(required = false) String applicationPassword,
+            @RequestParam(required = false) String adminApiKey,
+            @RequestParam(defaultValue = "false") boolean clearCredentials,
+            RedirectAttributes redirectAttributes
+    ) {
+        try {
+            publisherConfigurationService.update(
+                    platform,
+                    enabled,
+                    maxCharacters,
+                    contentType,
+                    authType,
+                    requiredScopes,
+                    apiBaseUrl,
+                    credentialSecretRef,
+                    generationInstructions,
+                    publisherCredentials(platform, accessToken, authorUrn, username, applicationPassword, adminApiKey),
+                    clearCredentials
+            );
+            redirectAttributes.addFlashAttribute("publisherSuccess", "Publisher settings saved. Credentials are never shown again.");
+        } catch (IllegalArgumentException ex) {
+            redirectAttributes.addFlashAttribute(
+                    "publisherError",
+                    ex.getMessage() == null ? "Publisher settings are invalid." : ex.getMessage()
+            );
+        } catch (IllegalStateException ex) {
+            redirectAttributes.addFlashAttribute(
+                    "publisherError",
+                    ex.getMessage() == null ? "Publisher credentials could not be saved." : ex.getMessage()
+            );
+        }
+        return "redirect:/ui/publishers";
+    }
+
+    private static Map<String, String> publisherCredentials(
+            String platform,
+            String accessToken,
+            String authorUrn,
+            String username,
+            String applicationPassword,
+            String adminApiKey
+    ) {
+        Map<String, String> values = new LinkedHashMap<>();
+        switch (platform.trim().toUpperCase(java.util.Locale.ROOT)) {
+            case "X" -> addCredential(values, "accessToken", accessToken);
+            case "LINKEDIN" -> {
+                addCredential(values, "accessToken", accessToken);
+                addCredential(values, "authorUrn", authorUrn);
+            }
+            case "WORDPRESS" -> {
+                addCredential(values, "username", username);
+                addCredential(values, "applicationPassword", applicationPassword);
+            }
+            case "GHOST" -> addCredential(values, "adminApiKey", adminApiKey);
+            default -> { }
+        }
+        return Map.copyOf(values);
+    }
+
+    private static void addCredential(Map<String, String> credentials, String name, String value) {
+        if (value != null && !value.isBlank()) {
+            credentials.put(name, value.trim());
+        }
+    }
+
+    @PostMapping("/runs/{runId}/delete")
+    public String deleteRun(@PathVariable UUID runId, RedirectAttributes redirectAttributes) {
+        try {
+            if (runDeletionService.deleteRun(runId)) {
+                redirectAttributes.addFlashAttribute(
+                        "deleteSuccess",
+                        "Run and its locally stored history were deleted. Published external content is not affected."
+                );
+            } else {
+                redirectAttributes.addFlashAttribute("deleteError", "This run was already deleted or no longer exists.");
+            }
+        } catch (RunDeletionNotAllowedException ex) {
+            log.info("workflow.run.delete_blocked runId={} state={}", runId, ex.state());
+            redirectAttributes.addFlashAttribute(
+                    "deleteError",
+                    "This run cannot be deleted while it is " + ex.state() + ". Try again after it finishes."
+            );
+        }
+        return "redirect:/ui/runs";
     }
 
     @PostMapping("/runs/start")
     public ResponseEntity<String> startRun(
             @RequestParam String topicDescription,
-            @RequestParam(defaultValue = "BLOG") String contentType
+            @RequestParam(defaultValue = "BLOG") String contentType,
+            @RequestParam(name = "targetPlatforms", required = false) List<String> targetPlatforms
     ) {
         String normalizedTopic = topicDescription == null ? "" : topicDescription.trim();
-        String normalizedType = contentType == null || contentType.isBlank() ? "BLOG" : contentType.trim().toUpperCase();
+        String normalizedType = contentType == null || contentType.isBlank()
+                ? "BLOG"
+                : contentType.trim().toUpperCase(java.util.Locale.ROOT);
 
-        if (normalizedTopic.isEmpty()) {
+        if (normalizedTopic.isEmpty() || targetPlatforms == null || targetPlatforms.isEmpty()) {
+            String errorMessage = normalizedTopic.isEmpty()
+                    ? "Topic description is required."
+                    : "Select at least one enabled publisher.";
             String html = "<div class='rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800'>"
-                    + "Topic description is required.</div>";
+                    + errorMessage + "</div>";
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                     .header(HttpHeaders.CACHE_CONTROL, "no-store")
                     .header("HX-Retarget", "#start-feedback")
@@ -72,10 +199,10 @@ public class UiController {
                     .body(html);
         }
 
-        Map<String, Object> body = Map.of(
-                "topicDescription", normalizedTopic,
-                "contentType", normalizedType
-        );
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("topicDescription", normalizedTopic);
+        body.put("contentType", normalizedType);
+        body.put("targetPlatforms", targetPlatforms);
 
         try {
             @SuppressWarnings("unchecked")
@@ -164,7 +291,6 @@ public class UiController {
             @RequestParam String action,
             @RequestParam(defaultValue = "reviewer-ui") String actorId,
             @RequestParam(required = false) String notes,
-            @RequestParam(defaultValue = "MOCK_BLOG") String platform,
             @RequestParam(required = false) Integer expectedRevision,
             @RequestParam(required = false) String idempotencyKey
     ) {
@@ -182,10 +308,6 @@ public class UiController {
         payload.put("actorId", actorId);
         payload.put("notes", normalizedNotes);
         payload.put("expectedRevision", resolvedRevision);
-        if ("APPROVE".equals(normalizedAction)) {
-            payload.put("platform", platform);
-        }
-
         String payloadHash = Integer.toHexString(payload.hashCode());
         String effectiveKey = (idempotencyKey != null && !idempotencyKey.isBlank())
                 ? idempotencyKey.trim()

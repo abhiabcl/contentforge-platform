@@ -1,6 +1,6 @@
 package com.av.contentforge.orchestrator;
 
-import com.av.contentforge.config.AiProperties;
+import com.av.contentforge.config.ContentForgeAiProperties;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.Locale;
@@ -34,11 +34,11 @@ public class ResilientLlmStepExecutor {
     );
 
     private final JdbcClient jdbc;
-    private final AiProperties aiProperties;
+    private final ContentForgeAiProperties aiProperties;
     private final Duration baseBackoff = Duration.ofMillis(500);
     private final Duration maxBackoff = Duration.ofSeconds(8);
 
-    public ResilientLlmStepExecutor(JdbcClient jdbc, AiProperties aiProperties) {
+    public ResilientLlmStepExecutor(JdbcClient jdbc, ContentForgeAiProperties aiProperties) {
         this.jdbc = jdbc;
         this.aiProperties = aiProperties;
     }
@@ -131,7 +131,7 @@ public class ResilientLlmStepExecutor {
 
     private String resolveModelForStep(String stepName) {
         String normalized = stepName == null ? "" : stepName.toLowerCase(Locale.ROOT);
-        AiProperties.Models models = aiProperties.models();
+        ContentForgeAiProperties.Models models = aiProperties.models();
         if (normalized.contains("research")) {
             return models.research();
         }

@@ -48,6 +48,16 @@
                 <span th:text="${msg.meta}">Meta</span>
             </div>
             <div class="text-sm text-slate-800 whitespace-pre-wrap" th:text="${msg.bodyMarkdown}">Body</div>
+            <div th:if="${!#maps.isEmpty(msg.platformPosts)}"
+                 class="space-y-2 rounded-lg border border-blue-100 bg-blue-50 p-3">
+                <div class="text-xs font-semibold text-blue-900">Platform-specific drafts</div>
+                <div th:each="platformPost : ${msg.platformPosts}" class="space-y-1">
+                    <div class="text-[11px] font-semibold uppercase tracking-wide text-slate-600"
+                         th:text="${platformPost.key}">PLATFORM</div>
+                    <div class="whitespace-pre-wrap text-xs text-slate-800"
+                         th:text="${platformPost.value}">Platform content</div>
+                </div>
+            </div>
             <div th:if="${msg.socialCopy != null}"
                  class="rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-xs text-slate-700 whitespace-pre-wrap"
                  th:text="${msg.socialCopy}">Social copy</div>
@@ -81,14 +91,7 @@
             <input type="hidden" name="actorId" value="reviewer-ui">
 
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                <label class="flex items-center gap-2">
-                    <span>Publish target</span>
-                    <select name="platform"
-                            class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800">
-                        <option value="MOCK_BLOG" selected>MOCK_BLOG</option>
-                        <option value="GHOST">GHOST</option>
-                    </select>
-                </label>
+                <span>Approving publishes to the destinations selected when this run started.</span>
                 <span id="expected-rev-label"
                       class="font-mono text-[11px] text-slate-400"
                       th:text="'expectedRevision=' + ${thread.activeRevision}">expectedRevision=2</span>

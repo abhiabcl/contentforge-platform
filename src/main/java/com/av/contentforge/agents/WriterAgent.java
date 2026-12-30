@@ -1,11 +1,15 @@
 package com.av.contentforge.agents;
 
 import com.av.contentforge.ai.LlmTelemetrySink;
+import com.av.contentforge.ai.LlmRole;
+import com.av.contentforge.ai.LlmRunConfigurationSnapshot;
 import com.av.contentforge.ai.StructuredLlmGateway;
 import com.av.contentforge.config.ContentForgeAiProperties;
 import com.av.contentforge.spi.AgentStep;
 import com.av.contentforge.spi.WorkflowContext;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -22,11 +26,20 @@ import org.springframework.stereotype.Component;
 public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
 
     private static final Logger log = LoggerFactory.getLogger(WriterAgent.class);
+    private record PlatformSpec(
+            String platform,
+            String displayName,
+            int maxCharacters,
+            String contentType,
+            String generationInstructions
+    ) {}
 
     private static final String SYSTEM_PROMPT = """
             You are WriterAgent. Given a topic description, optional research findings,
             and optional reviewer feedback, produce a clear technical article and concise
-            social copy as structured output matching WriterOutput. Keep slug URL-safe
+            social copy as structured output matching WriterOutput. Create a tailored
+            platformPosts entry for each requested destination, following its format,
+            character limit, and generation instructions. Keep slug URL-safe
             (lowercase letters, numbers, and hyphens). When revising, update the previous
             draft in place: preserve correct content not addressed by the reviewer, keep
             the original topic, and do not replace it with an unrelated article.
@@ -86,11 +99,13 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
         int revision = ctx.activeRevision();
 
         String reviewerNotes = Objects.toString(payload.getOrDefault("reviewerNotes", ""), "").trim();
+        List<PlatformSpec> platformSpecs = platformSpecs(payload.get("platformProfiles"));
         String feedbackInstruction = revision > 1 && !reviewerNotes.isBlank()
                 ? "\n\nReviewer feedback (revision " + revision + "): " + reviewerNotes
                 : "";
 
-        if (isLiveProvider() && writerChatClient != null) {
+        var configVersion = LlmRunConfigurationSnapshot.versionFrom(ctx);
+        if (configVersion.isPresent() || (isLiveProvider() && writerChatClient != null)) {
             String topic = (input != null && input.topicDescription() != null && !input.topicDescription().isBlank())
                     ? input.topicDescription().trim()
                     : "Untitled Topic";
@@ -103,8 +118,12 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
                     agentName(),
                     ctx != null ? ctx.runId() : null,
                     revision,
-                    aiProps.provider(),
-                    aiProps.models().writer(),
+                    configVersion.isPresent()
+                            ? "openai-compatible"
+                            : (aiProps != null ? aiProps.provider() : null),
+                    configVersion.isPresent()
+                            ? "config-version-" + configVersion.get()
+                            : (aiProps != null ? aiProps.models().writer() : null),
                     topic.length(),
                     researchContext != null);
 
@@ -120,17 +139,41 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
             if (!feedbackInstruction.isBlank()) {
                 userPrompt.append(feedbackInstruction.trim()).append("\n");
             }
+            if (!platformSpecs.isEmpty()) {
+                userPrompt.append("Requested platform destinations:\n");
+                for (PlatformSpec spec : platformSpecs) {
+                    userPrompt.append("- ").append(spec.platform())
+                            .append(" (").append(spec.displayName()).append("), format=")
+                            .append(spec.contentType())
+                            .append(", maxCharacters=")
+                            .append(spec.maxCharacters() == 0 ? "unlimited" : spec.maxCharacters());
+                    if (spec.generationInstructions() != null) {
+                        userPrompt.append(", editorial guidance=").append(spec.generationInstructions());
+                    }
+                    userPrompt.append("\n");
+                }
+                userPrompt.append("Return platformPosts as a map keyed by the exact platform codes above. ")
+                        .append("Respect each character limit; do not include API credentials or endpoint data.\n");
+            }
 
-            StructuredLlmGateway.LlmResult<WriterOutput> result = gateway.callStructured(
-                    writerChatClient,
-                    SYSTEM_PROMPT,
-                    userPrompt.toString(),
-                    aiProps.models().writer(),
-                    WriterOutput.class
-            );
+            StructuredLlmGateway.LlmResult<WriterOutput> result = configVersion.isPresent()
+                    ? gateway.callStructured(
+                            configVersion.get(),
+                            LlmRole.WRITER,
+                            SYSTEM_PROMPT,
+                            userPrompt.toString(),
+                            WriterOutput.class
+                    )
+                    : gateway.callStructured(
+                            writerChatClient,
+                            SYSTEM_PROMPT,
+                            userPrompt.toString(),
+                            aiProps.models().writer(),
+                            WriterOutput.class
+                    );
 
             telemetrySink.record(ctx.runId(), revision, agentName(), result);
-            WriterOutput output = result.value();
+            WriterOutput output = withPlatformPosts(result.value(), platformSpecs);
             log.info("[AGENT] completed name={} runId={} revision={} titleChars={} bodyChars={} citations={}",
                     agentName(),
                     ctx != null ? ctx.runId() : null,
@@ -147,7 +190,80 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
                 revision,
                 aiProps != null ? aiProps.provider() : null,
                 writerChatClient == null ? "chat_client_unavailable" : "non_live_provider");
-        return draftContent(input, priorArtifacts, feedbackInstruction, revision);
+        return withPlatformPosts(
+                draftContent(input, priorArtifacts, feedbackInstruction, revision),
+                platformSpecs
+        );
+    }
+
+    private WriterOutput withPlatformPosts(WriterOutput output, List<PlatformSpec> platformSpecs) {
+        if (output == null || platformSpecs.isEmpty()) {
+            return output;
+        }
+
+        Map<String, String> generatedPosts = new LinkedHashMap<>();
+        for (PlatformSpec spec : platformSpecs) {
+            String content = output.platformPosts().get(spec.platform());
+            if (content == null || content.isBlank()) {
+                content = "SOCIAL".equals(spec.contentType())
+                        ? output.socialCopy()
+                        : output.bodyMarkdown();
+            }
+            generatedPosts.put(spec.platform(), enforceCharacterLimit(content, spec.maxCharacters()));
+        }
+        return new WriterOutput(
+                output.title(),
+                output.slug(),
+                output.bodyMarkdown(),
+                output.socialCopy(),
+                output.citations(),
+                generatedPosts
+        );
+    }
+
+    private List<PlatformSpec> platformSpecs(Object rawProfiles) {
+        if (!(rawProfiles instanceof List<?> profiles)) {
+            return List.of();
+        }
+        List<PlatformSpec> result = new ArrayList<>();
+        for (Object rawProfile : profiles) {
+            if (!(rawProfile instanceof Map<?, ?> profile)) {
+                continue;
+            }
+            String platform = textValue(profile.get("platform"));
+            if (platform == null) {
+                continue;
+            }
+            Object rawLimit = profile.get("maxCharacters");
+            int maxCharacters = rawLimit instanceof Number number ? Math.max(0, number.intValue()) : 0;
+            result.add(new PlatformSpec(
+                    platform,
+                    Objects.toString(profile.get("displayName"), platform),
+                    maxCharacters,
+                    Objects.toString(profile.get("contentType"), "BOTH").toUpperCase(Locale.ROOT),
+                    textValue(profile.get("generationInstructions"))
+            ));
+        }
+        return List.copyOf(result);
+    }
+
+    private static String textValue(Object value) {
+        if (value == null || value.toString().isBlank()) {
+            return null;
+        }
+        return value.toString().trim();
+    }
+
+    private static String enforceCharacterLimit(String content, int maxCharacters) {
+        if (content == null || maxCharacters == 0) {
+            return content;
+        }
+        int codePointCount = content.codePointCount(0, content.length());
+        if (codePointCount <= maxCharacters) {
+            return content;
+        }
+        int endIndex = content.offsetByCodePoints(0, maxCharacters);
+        return content.substring(0, endIndex).stripTrailing();
     }
 
     private WriterOutput draftContent(

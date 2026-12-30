@@ -1,6 +1,6 @@
 package com.av.contentforge.ui;
 
-import com.av.contentforge.config.AiProperties;
+import com.av.contentforge.config.ContentForgeAiProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Timestamp;
@@ -8,7 +8,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -25,7 +27,11 @@ public class UiRunQueryService {
     private final ObjectMapper objectMapper;
     private final int maxRevisions;
 
-    public UiRunQueryService(JdbcClient jdbcClient, ObjectMapper objectMapper, AiProperties aiProperties) {
+    public UiRunQueryService(
+            JdbcClient jdbcClient,
+            ObjectMapper objectMapper,
+            ContentForgeAiProperties aiProperties
+    ) {
         this.jdbcClient = jdbcClient;
         this.objectMapper = objectMapper;
         this.maxRevisions = aiProperties.budgets().maxRevisions();
@@ -71,8 +77,26 @@ public class UiRunQueryService {
             String socialCopy,
             String footerNote,
             Instant timestamp,
-            int sortOrder
-    ) {}
+            int sortOrder,
+            Map<String, String> platformPosts
+    ) {
+        public ThreadMessageView {
+            platformPosts = platformPosts == null ? Map.of() : Map.copyOf(platformPosts);
+        }
+
+        public ThreadMessageView(
+                String role,
+                String title,
+                String meta,
+                String bodyMarkdown,
+                String socialCopy,
+                String footerNote,
+                Instant timestamp,
+                int sortOrder
+        ) {
+            this(role, title, meta, bodyMarkdown, socialCopy, footerNote, timestamp, sortOrder, Map.of());
+        }
+    }
 
     public record RunThreadView(
             UUID runId,
@@ -199,17 +223,20 @@ public class UiRunQueryService {
                        COALESCE(input_payload->>'contentType', 'BLOG') AS content_type,
                        state,
                        active_revision,
+                       COALESCE((input_payload->>'llmMaxRevisions')::int, :defaultMaxRevisions) AS max_revisions,
                        created_at
                 FROM workflow_runs
                 WHERE id = :runId
                 """)
                 .param("runId", runId)
+                .param("defaultMaxRevisions", maxRevisions)
                 .query((rs, rowNum) -> new Object[] {
                         rs.getObject("id", UUID.class),
                         rs.getString("topic_description"),
                         rs.getString("content_type"),
                         safeTrim(rs.getString("state")),
                         rs.getInt("active_revision"),
+                        rs.getInt("max_revisions"),
                         toInstantOrEpoch(rs.getTimestamp("created_at"))
                 })
                 .optional();
@@ -223,7 +250,8 @@ public class UiRunQueryService {
         String contentType = (String) run[2];
         String state = (String) run[3];
         int activeRevision = (int) run[4];
-        Instant createdAt = (Instant) run[5];
+        int runMaxRevisions = (int) run[5];
+        Instant createdAt = (Instant) run[6];
 
         List<ThreadMessageView> messages = new ArrayList<>();
         messages.add(new ThreadMessageView(
@@ -275,7 +303,8 @@ public class UiRunQueryService {
                         social,
                         "Artifact: WriterAgent",
                         ts,
-                        rev * 100 + 10
+                        rev * 100 + 10,
+                        platformPosts(node)
                 ));
             } else if ("CriticAgent".equals(step)) {
                 String summary = firstNonBlank(
@@ -372,8 +401,8 @@ public class UiRunQueryService {
                 contentType,
                 state,
                 activeRevision,
-                maxRevisions,
-                maxRevisions > 0 && activeRevision >= maxRevisions,
+                runMaxRevisions,
+                runMaxRevisions > 0 && activeRevision >= runMaxRevisions,
                 messages
         ));
     }
@@ -403,6 +432,20 @@ public class UiRunQueryService {
         }
         String value = node.get(field).asText();
         return value.isBlank() ? null : value;
+    }
+
+    private static Map<String, String> platformPosts(JsonNode node) {
+        JsonNode posts = node == null ? null : node.get("platformPosts");
+        if (posts == null || !posts.isObject()) {
+            return Map.of();
+        }
+        Map<String, String> result = new LinkedHashMap<>();
+        posts.fields().forEachRemaining(entry -> {
+            if (entry.getValue() != null && !entry.getValue().isNull()) {
+                result.put(entry.getKey(), entry.getValue().asText());
+            }
+        });
+        return Map.copyOf(result);
     }
 
     private static String firstNonBlank(String... candidates) {

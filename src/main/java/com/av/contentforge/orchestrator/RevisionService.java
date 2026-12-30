@@ -40,7 +40,7 @@ public class RevisionService {
     @Transactional
     public RevisionResult requestChanges(UUID runId, String actorId, String feedbackNotes) {
         RunRow run = lockAndLoadRun(runId);
-        RunState currentState = RunState.valueOf(run.state());
+        RunState currentState = RunState.fromPersisted(run.state());
 
         if (currentState != RunState.PENDING_APPROVAL
                 || !currentState.canTransitionTo(RunState.RUNNING)) {

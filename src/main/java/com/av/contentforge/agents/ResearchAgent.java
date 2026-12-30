@@ -1,6 +1,8 @@
 package com.av.contentforge.agents;
 
 import com.av.contentforge.ai.LlmTelemetrySink;
+import com.av.contentforge.ai.LlmRole;
+import com.av.contentforge.ai.LlmRunConfigurationSnapshot;
 import com.av.contentforge.ai.StructuredLlmGateway;
 import com.av.contentforge.config.ContentForgeAiProperties;
 import com.av.contentforge.spi.AgentStep;
@@ -79,27 +81,30 @@ public class ResearchAgent implements AgentStep<ResearchInput, ResearchOutput> {
         String topic = (input != null && input.topicDescription() != null && !input.topicDescription().isBlank())
                 ? input.topicDescription().trim()
                 : "Distributed workflows";
+        var configVersion = LlmRunConfigurationSnapshot.versionFrom(context);
 
         log.info("[AGENT] start name={} runId={} revision={} provider={} model={} topicChars={}",
                 agentName(),
                 context != null ? context.runId() : null,
                 context != null ? context.activeRevision() : null,
-                aiProps != null ? aiProps.provider() : null,
-                aiProps != null ? aiProps.models().research() : null,
+                configVersion.isPresent() ? "openai-compatible" : (aiProps != null ? aiProps.provider() : null),
+                configVersion.isPresent()
+                        ? "config-version-" + configVersion.get()
+                        : (aiProps != null ? aiProps.models().research() : null),
                 topic.length());
 
-        if (isLiveProvider() && researchChatClient != null) {
-            String modelName = aiProps.models().research();
+        if (configVersion.isPresent() || (isLiveProvider() && researchChatClient != null)) {
+            String modelName = configVersion.isPresent()
+                    ? "run-config-v" + configVersion.get()
+                    : aiProps.models().research();
             String userPrompt = "Research topic: " + topic
                     + "\nBrand profile version: " + (context != null ? context.brandProfileVersion() : 1);
 
-            StructuredLlmGateway.LlmResult<ResearchOutput> result = gateway.callStructured(
-                    researchChatClient,
-                    SYSTEM_PROMPT,
-                    userPrompt,
-                    modelName,
-                    ResearchOutput.class
-            );
+            StructuredLlmGateway.LlmResult<ResearchOutput> result = configVersion.isPresent()
+                    ? gateway.callStructured(
+                            configVersion.get(), LlmRole.RESEARCH, SYSTEM_PROMPT, userPrompt, ResearchOutput.class)
+                    : gateway.callStructured(
+                            researchChatClient, SYSTEM_PROMPT, userPrompt, modelName, ResearchOutput.class);
 
             if (context != null) {
                 telemetrySink.record(context.runId(), context.activeRevision(), agentName(), result);

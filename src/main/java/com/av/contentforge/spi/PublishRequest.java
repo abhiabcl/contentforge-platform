@@ -7,6 +7,5 @@ public record PublishRequest(
         String platform,
         String idempotencyKey,
         String title,
-        String markdown,
-        String socialCopy
+        String content
 ) {}

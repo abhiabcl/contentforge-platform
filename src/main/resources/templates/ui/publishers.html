@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ContentForge Studio — Publisher Settings</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900">
+<header class="border-b border-slate-200 bg-white px-4 py-3">
+    <div class="mx-auto flex max-w-5xl items-center justify-between">
+        <h1 class="text-base font-semibold">Publisher Settings</h1>
+        <nav class="flex items-center gap-4 text-xs font-medium">
+            <a href="/ui/llm" class="text-blue-700 hover:text-blue-900">LLM settings</a>
+            <a href="/ui/runs" class="text-blue-700 hover:text-blue-900">Back to Recent Runs</a>
+        </nav>
+    </div>
+</header>
+
+<main class="mx-auto max-w-5xl space-y-4 p-4">
+    <div class="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900">
+        Credentials entered here are encrypted before storage and are never shown again. Set
+        <code>PUBLISHER_CREDENTIALS_ENCRYPTION_KEY</code> to a base64-encoded 32-byte key before saving credentials.
+        Keep that key outside the database and back it up securely. OAuth tokens are entered manually; this page does not perform OAuth authorization or refresh.
+    </div>
+    <div th:if="${publisherSuccess != null}"
+         class="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800"
+         role="status" th:text="${publisherSuccess}">Settings saved.</div>
+    <div th:if="${publisherError != null}"
+         class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800"
+         role="alert" th:text="${publisherError}">Settings could not be saved.</div>
+
+    <section th:each="publisher : ${publishers}"
+             class="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold" th:text="${publisher.displayName}">Publisher</h2>
+            <span class="rounded-full px-2.5 py-1 text-[11px] font-medium"
+                  th:classappend="${publisher.adapterAvailable ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-900'}"
+                  th:text="${publisher.adapterAvailable ? 'Adapter available' : 'Configuration only — adapter not installed'}">
+                Adapter status
+            </span>
+        </div>
+
+        <form method="post"
+              th:action="@{/ui/publishers/{platform}(platform=${publisher.platform})}"
+              class="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <label class="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" name="enabled" value="true"
+                       th:checked="${publisher.enabled}"
+                       class="rounded border-slate-300 text-blue-600 focus:ring-blue-500">
+                Enable for content generation and selection
+            </label>
+
+            <label class="space-y-1 text-xs font-medium text-slate-700">
+                <span>Content format</span>
+                <select name="contentType" required
+                        class="w-full rounded-md border border-slate-300 bg-white px-3 py-2">
+                    <option value="SOCIAL" th:selected="${publisher.contentType == 'SOCIAL'}">Social post</option>
+                    <option value="BLOG" th:selected="${publisher.contentType == 'BLOG'}">Blog article</option>
+                    <option value="BOTH" th:selected="${publisher.contentType == 'BOTH'}">Both / general</option>
+                </select>
+            </label>
+
+            <label class="space-y-1 text-xs font-medium text-slate-700">
+                <span>Maximum characters (0 = no limit)</span>
+                <input type="number" name="maxCharacters" min="0" max="1000000" required
+                       th:value="${publisher.maxCharacters}"
+                       class="w-full rounded-md border border-slate-300 px-3 py-2">
+            </label>
+
+            <label class="space-y-1 text-xs font-medium text-slate-700">
+                <span>Authentication method</span>
+                <select name="authType" required
+                        class="w-full rounded-md border border-slate-300 bg-white px-3 py-2">
+                    <option th:if="${publisher.platform == 'MOCK_BLOG'}" value="NONE" selected>None / mock</option>
+                    <option th:if="${publisher.platform == 'X' or publisher.platform == 'LINKEDIN'}"
+                            value="OAUTH2" selected>OAuth 2.0 access token</option>
+                    <option th:if="${publisher.platform == 'WORDPRESS'}"
+                            value="APPLICATION_PASSWORD" selected>Application password</option>
+                    <option th:if="${publisher.platform == 'GHOST'}"
+                            value="API_KEY" selected>Admin API key</option>
+                </select>
+            </label>
+
+            <label class="space-y-1 text-xs font-medium text-slate-700">
+                <span>API base URL (HTTPS; localhost HTTP for development)</span>
+                <input type="url" name="apiBaseUrl" maxlength="500"
+                       th:value="${publisher.apiBaseUrl}"
+                       placeholder="https://api.example.com"
+                       class="w-full rounded-md border border-slate-300 px-3 py-2">
+            </label>
+
+            <label th:if="${publisher.platform == 'X' or publisher.platform == 'LINKEDIN'}"
+                   class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+                <span th:text="${publisher.platform == 'X' ? 'X OAuth 2.0 user access token (tweet.write)' : 'LinkedIn OAuth 2.0 access token (w_member_social)'}">OAuth access token</span>
+                <input type="password" name="accessToken" maxlength="4000" autocomplete="new-password"
+                       class="w-full rounded-md border border-slate-300 px-3 py-2"
+                       placeholder="Leave blank to keep the saved credential">
+            </label>
+
+            <label th:if="${publisher.platform == 'LINKEDIN'}"
+                   class="space-y-1 text-xs font-medium text-slate-700">
+                <span>Author URN (person or organization)</span>
+                <input type="text" name="authorUrn" maxlength="200"
+                       placeholder="urn:li:person:..."
+                       class="w-full rounded-md border border-slate-300 px-3 py-2">
+            </label>
+
+            <th:block th:if="${publisher.platform == 'WORDPRESS'}">
+                <label class="space-y-1 text-xs font-medium text-slate-700">
+                    <span>WordPress username</span>
+                    <input type="text" name="username" maxlength="200" autocomplete="username"
+                           class="w-full rounded-md border border-slate-300 px-3 py-2"
+                           placeholder="Leave blank to keep saved credentials">
+                </label>
+                <label class="space-y-1 text-xs font-medium text-slate-700">
+                    <span>WordPress application password</span>
+                    <input type="password" name="applicationPassword" maxlength="500" autocomplete="new-password"
+                           class="w-full rounded-md border border-slate-300 px-3 py-2">
+                </label>
+            </th:block>
+
+            <label th:if="${publisher.platform == 'GHOST'}"
+                   class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+                <span>Ghost Admin API key (key ID:hex secret)</span>
+                <input type="password" name="adminApiKey" maxlength="200" autocomplete="new-password"
+                       class="w-full rounded-md border border-slate-300 px-3 py-2"
+                       placeholder="Leave blank to keep the saved credential">
+            </label>
+
+            <label class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+                <span>Required OAuth scopes (if applicable)</span>
+                <input type="text" name="requiredScopes" maxlength="500"
+                       th:value="${publisher.requiredScopes}"
+                       placeholder="scope.read scope.write"
+                       class="w-full rounded-md border border-slate-300 px-3 py-2">
+            </label>
+
+            <label class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+                <span>Platform-specific generation guidance</span>
+                <textarea name="generationInstructions" maxlength="2000" rows="3"
+                          th:text="${publisher.generationInstructions}"
+                          placeholder="Describe tone, structure, required fields, or other editorial constraints."
+                          class="w-full rounded-md border border-slate-300 px-3 py-2 font-normal"></textarea>
+            </label>
+
+            <div class="flex items-center justify-between gap-3 md:col-span-2">
+                <p class="text-[11px] text-slate-500">
+                    Adapter:
+                    <span th:text="${publisher.adapterAvailable ? 'available' : 'not installed'}">not installed</span>.
+                    Credentials:
+                    <span th:text="${publisher.credentialConfigured ? 'configured' : 'not configured'}">not configured</span>.
+                </p>
+                <label th:if="${publisher.platform != 'MOCK_BLOG'}"
+                       class="flex items-center gap-2 text-[11px] text-rose-700">
+                    <input type="checkbox" name="clearCredentials" value="true"
+                           class="rounded border-slate-300 text-rose-600 focus:ring-rose-500">
+                    Delete saved credentials
+                </label>
+                <button type="submit"
+                        class="shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700">
+                    Save settings
+                </button>
+            </div>
+        </form>
+    </section>
+</main>
+</body>
+</html>
