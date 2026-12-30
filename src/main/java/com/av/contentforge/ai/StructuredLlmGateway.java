@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -61,12 +62,23 @@ public class StructuredLlmGateway {
 
     public static AutoCloseable withStepContext(UUID runId, int revision, String stepName) {
         StepContext previous = STEP_CONTEXT.get();
-        STEP_CONTEXT.set(StepContext.of(runId, revision, stepName));
+        StepContext context = StepContext.of(runId, revision, stepName);
+        var previousMdc = MDC.getCopyOfContextMap();
+        STEP_CONTEXT.set(context);
+        MDC.put("correlationId", context.correlationId());
+        MDC.put("runId", runId == null ? "" : runId.toString());
+        MDC.put("revision", Integer.toString(revision));
+        MDC.put("stepName", stepName);
         return () -> {
             if (previous != null) {
                 STEP_CONTEXT.set(previous);
             } else {
                 STEP_CONTEXT.remove();
+            }
+            if (previousMdc == null) {
+                MDC.clear();
+            } else {
+                MDC.setContextMap(previousMdc);
             }
         };
     }

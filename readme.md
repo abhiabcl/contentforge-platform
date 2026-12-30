@@ -7,6 +7,11 @@
 
 This README serves as both a verification summary and an operational context brief for AI coding agents implementing future features without breaking existing invariants.
 
+## Architecture and setup
+
+- [Project context (HLD, LLD, invariants, and extension guidance)](./docs/PROJECT_CONTEXT.md)
+- [Setup and use guide](./docs/SETUP.md)
+
 ---
 
 ## AI Agent Quick-Start & Invariants
@@ -110,7 +115,7 @@ Follow this sequence for every phase below so existing invariants stay intact:
 - **Scope:** Close remaining post-restart verification, secret hygiene, and CI guards.
 - **Concrete changes:**
   - Trigger one controlled step failure on the running build and assert 1 `FAILED` row in `agent_executions` (`revision` populated, `attempt = 1`, no duplicate `PIPELINE` row, no partial `workflow_artifacts` row).
-  - Remove hardcoded `DB_URL` / `editor_dev_password` defaults from tracked scripts in `test-script/`; load local overrides from untracked `.env.local` and inject production secrets via KMS/Vault/CI env vars.
+  - Verify tracked scripts contain no database URLs or password literals; keep local overrides untracked and inject production secrets via a secret manager or protected CI environment.
   - Add automated integration tests for `REQUEST_CHANGES` → revision-2 lineage (`source_revision`, `parent_artifact_id`, `active_revision`), `Idempotency-Key` replay/mismatch (`409`), and `expectedRevision` conflicts.
 - **Acceptance criteria:** Zero secrets in tracked files; CI runs lineage + Phase 4 tests; fresh `FAILED` telemetry row verified.
 

@@ -159,16 +159,20 @@ public class WorkflowController {
                 .update();
 
         pipelineRunner.transitionState(runId, RunState.RUNNING);
+        log.info("workflow.run.queued runId={} contentType={}", runId, req.contentType());
         try {
             workflowTaskExecutor.execute(() -> {
+                log.info("workflow.run.worker_started runId={}", runId);
                 try {
                     pipelineRunner.runSequence(
                             runId, "default", DEFAULT_BRAND_ID, 1, 1,
                             Map.of("topicDescription", req.topicDescription()),
                             DEFAULT_STEPS
                     );
+                    log.info("workflow.run.worker_completed runId={}", runId);
                 } catch (RuntimeException ex) {
-                    log.error("Background workflow failed for runId={}", runId, ex);
+                    log.error("workflow.run.worker_failed runId={} errorType={}",
+                            runId, ex.getClass().getSimpleName(), ex);
                     try {
                         pipelineRunner.transitionState(runId, RunState.FAILED_TERMINAL);
                     } catch (RuntimeException stateEx) {
@@ -177,6 +181,7 @@ public class WorkflowController {
                 }
             });
         } catch (TaskRejectedException ex) {
+            log.error("workflow.run.rejected runId={} reason=executor_capacity_exceeded", runId);
             pipelineRunner.transitionState(runId, RunState.FAILED_TERMINAL);
             throw ex;
         }

@@ -49,7 +49,8 @@ TRUNCATE TABLE agent_executions,
 
 ##Create and grant permission for editor role
 
-CREATE USER editor WITH PASSWORD 'editor_dev_password' CREATEDB;
+CREATE USER editor WITH LOGIN CREATEDB;
+\password editor
 CREATE DATABASE editor_db OWNER editor;
 
 \c editor_db
