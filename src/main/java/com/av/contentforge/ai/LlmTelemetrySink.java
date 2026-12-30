@@ -27,7 +27,7 @@ public class LlmTelemetrySink {
         }
     }
 
-    private record Key(UUID runId, int revision, String stepName) {}
+    private record Key(UUID runId, int revision, String stepName, String correlationId) {}
 
     private final Map<Key, RecordedTelemetry> latest = new ConcurrentHashMap<>();
 
@@ -38,7 +38,10 @@ public class LlmTelemetrySink {
         int promptTokens = result.promptTokens();
         int completionTokens = result.completionTokens();
 
-        Key key = new Key(runId, revision, stepName);
+        String correlationId = StructuredLlmGateway.currentStepContext()
+                .map(StructuredLlmGateway.StepContext::correlationId)
+                .orElse(null);
+        Key key = new Key(runId, revision, stepName, correlationId);
         latest.put(key, new RecordedTelemetry(
                 result.model(),
                 promptTokens,
@@ -49,10 +52,19 @@ public class LlmTelemetrySink {
     }
 
     public Optional<RecordedTelemetry> consume(UUID runId, int revision, String stepName) {
+        return consume(runId, revision, stepName, null);
+    }
+
+    public Optional<RecordedTelemetry> consume(
+            UUID runId,
+            int revision,
+            String stepName,
+            String correlationId
+    ) {
         if (runId == null || stepName == null) {
             return Optional.empty();
         }
-        return Optional.ofNullable(latest.remove(new Key(runId, revision, stepName)));
+        return Optional.ofNullable(latest.remove(new Key(runId, revision, stepName, correlationId)));
     }
 
     public void clearRun(UUID runId) {

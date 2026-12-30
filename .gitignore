@@ -1,5 +1,6 @@
 HELP.md
 target/
+logs/
 test-script/
 .mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
@@ -39,5 +40,5 @@ build/
 *.env.local
 
 
-
+read.me
 .env.local

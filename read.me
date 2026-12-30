@@ -9,10 +9,48 @@ bin/psql -h localhost -U postgres -d postgres
 bin/pg_ctl -D pgsql-data status
 bin/pg_ctl -D pgsql-data stop
 
+bin/psql -U editor -d editor_db
+
+editor_db=> \dt
+                  List of tables
+ Schema |          Name          | Type  | Owner
+--------+------------------------+-------+--------
+ public | agent_executions       | table | editor
+ public | approval_events        | table | editor
+ public | brand_profile_versions | table | editor
+ public | brand_profiles         | table | editor
+ public | decision_idempotency   | table | editor
+ public | flyway_schema_history  | table | editor
+ public | llm_usage_audit        | table | editor
+ public | publish_attempts       | table | editor
+ public | shedlock               | table | editor
+ public | workflow_artifacts     | table | editor
+ public | workflow_runs          | table | editor
+(11 rows)
+
+To do the clean-up
+-- Preserve Flyway's migration history; clearing it causes applied migrations to run again.
+TRUNCATE TABLE agent_executions,
+    approval_events,
+    brand_profile_versions,
+    brand_profiles,
+    decision_idempotency,
+    llm_usage_audit,
+    publish_attempts,
+    shedlock,
+    workflow_artifacts,
+    workflow_runs;
+
+-- Recovery only if migration history was already emptied: verify the schema is
+-- complete through V4 and the history table has zero rows before dropping it.
+-- Restarting then lets baseline-on-migrate recreate the V4 baseline.
+-- SELECT COUNT(*) FROM public.flyway_schema_history;
+-- DROP TABLE public.flyway_schema_history;
 
 ##Create and grant permission for editor role
 
-CREATE USER editor WITH PASSWORD 'editor_dev_password' CREATEDB;
+CREATE USER editor WITH LOGIN CREATEDB;
+\password editor
 CREATE DATABASE editor_db OWNER editor;
 
 \c editor_db
@@ -64,3 +102,19 @@ SELECT pg_terminate_backend(22132);
 curl -sS -X POST http://localhost:8080/api/runs \
   -H "Content-Type: application/json" \
   -d '{"topicDescription":"Event-driven telemetry in Spring AI","contentType":"BOTH"}
+
+curl -i -s -X POST "http://localhost:8080/ui/runs/${RUN_ID}/decisions" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data-urlencode "action=APPROVE" \
+  --data-urlencode "notes=smoke test"
+
+curl -i -s -X POST "http://localhost:8080/ui/runs/${RUN_ID}/decisions" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data-urlencode "action=REQUEST_CHANGES" \
+  --data-urlencode "notes="
+
+curl -i -s -X POST "http://localhost:8080/ui/runs/${RUN_ID}/decisions" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  -H "X-Actor-Id: reviewer-1" \
+  --data-urlencode "action=APPROVE"
+

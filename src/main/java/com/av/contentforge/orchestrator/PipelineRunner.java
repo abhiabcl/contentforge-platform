@@ -18,11 +18,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class PipelineRunner {
@@ -36,6 +41,8 @@ public class PipelineRunner {
     private final ObjectMapper mapper;
     private final ExecutionTelemetryService telemetryService;
     private final LlmTelemetrySink telemetrySink;
+    private final TransactionTemplate transactionTemplate;
+    private final MeterRegistry meterRegistry;
 
     public PipelineRunner(
             AgentRegistry registry,
@@ -43,7 +50,9 @@ public class PipelineRunner {
             JdbcClient jdbc,
             ObjectMapper mapper,
             ExecutionTelemetryService telemetryService,
-            LlmTelemetrySink telemetrySink
+            LlmTelemetrySink telemetrySink,
+            PlatformTransactionManager transactionManager,
+            MeterRegistry meterRegistry
     ) {
         this.registry = registry;
         this.artifactStore = artifactStore;
@@ -51,9 +60,10 @@ public class PipelineRunner {
         this.mapper = mapper;
         this.telemetryService = telemetryService;
         this.telemetrySink = telemetrySink;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.meterRegistry = meterRegistry;
     }
 
-    @Transactional
     public <I, O> O runSingleStep(
             UUID runId,
             int revision,
@@ -69,6 +79,7 @@ public class PipelineRunner {
         log.info("[STEP] start corrId={} runId={} rev={} step={}", corrId, runId, revision, stepName);
 
         try {
+            telemetryService.recordStarted(runId, revision, DEFAULT_ATTEMPT, stepName, null);
             O output;
             try (var ignored = StructuredLlmGateway.withStepContext(runId, revision, stepName)) {
                 corrId = StructuredLlmGateway.currentStepContext()
@@ -84,23 +95,8 @@ public class PipelineRunner {
                     : artifactStore.findLatestArtifactId(runId, sourceRevision, stepName).orElse(null);
             String feedbackNotes = revision > 1 ? extractFeedbackNotes(inputPayload) : null;
 
-            try {
-                artifactStore.saveImmutableWithLineage(
-                        runId,
-                        stepName,
-                        revision,
-                        step.schemaVersion(),
-                        output,
-                        parentArtifactId,
-                        sourceRevision,
-                        feedbackNotes
-                );
-            } catch (Exception e) {
-                throw new IllegalStateException("Failed to persist artifact lineage for step " + stepName, e);
-            }
-
             Optional<LlmTelemetrySink.RecordedTelemetry> recorded =
-                    telemetrySink.consume(runId, revision, stepName);
+                    telemetrySink.consume(runId, revision, stepName, corrId);
 
             if (recorded.isEmpty()) {
                 log.warn("[TELEMETRY] missing recorded telemetry corrId={} runId={} rev={} step={}; falling back to {}",
@@ -121,27 +117,45 @@ public class PipelineRunner {
                     .filter(ms -> ms > 0L)
                     .orElse(elapsedMs);
 
+            transactionTemplate.executeWithoutResult(status -> {
+                try {
+                    artifactStore.saveImmutableWithLineage(
+                            runId,
+                            stepName,
+                            revision,
+                            step.schemaVersion(),
+                            output,
+                            parentArtifactId,
+                            sourceRevision,
+                            feedbackNotes
+                    );
+                } catch (Exception e) {
+                    throw new IllegalStateException("Failed to persist artifact lineage for step " + stepName, e);
+                }
+
+                recordExecution(
+                        runId,
+                        revision,
+                        stepName,
+                        DEFAULT_ATTEMPT,
+                        truncate(modelName, 120),
+                        tokensIn,
+                        tokensOut,
+                        costUsd,
+                        latencyMs,
+                        "SUCCESS",
+                        null
+                );
+            });
+
             log.info("[STEP] completed corrId={} runId={} rev={} step={} model={} tokensIn={} tokensOut={} latencyMs={}",
                     corrId, runId, revision, stepName, modelName, tokensIn, tokensOut, latencyMs);
-
-            recordExecution(
-                    runId,
-                    revision,
-                    stepName,
-                    DEFAULT_ATTEMPT,
-                    truncate(modelName, 120),
-                    tokensIn,
-                    tokensOut,
-                    costUsd,
-                    latencyMs,
-                    "SUCCESS",
-                    null
-            );
+            recordStepMetrics(stepName, "success", latencyMs);
             return output;
         } catch (TelemetryRecordedException ex) {
             long latencyMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000);
             Optional<LlmTelemetrySink.RecordedTelemetry> recorded =
-                    telemetrySink.consume(runId, revision, stepName);
+                    telemetrySink.consume(runId, revision, stepName, corrId);
             String modelName = recorded
                     .map(LlmTelemetrySink.RecordedTelemetry::modelName)
                     .filter(m -> m != null && !m.isBlank())
@@ -153,11 +167,12 @@ public class PipelineRunner {
             if (!ex.isTelemetryAlreadyRecorded()) {
                 recordFailureSafe(runId, revision, DEFAULT_ATTEMPT, stepName, modelName, latencyMs, ex);
             }
+            recordStepMetrics(stepName, "failure", latencyMs);
             throw new PipelineStepException(ex);
         } catch (RuntimeException ex) {
             long latencyMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000);
             Optional<LlmTelemetrySink.RecordedTelemetry> recorded =
-                    telemetrySink.consume(runId, revision, stepName);
+                    telemetrySink.consume(runId, revision, stepName, corrId);
             String modelName = recorded
                     .map(LlmTelemetrySink.RecordedTelemetry::modelName)
                     .filter(m -> m != null && !m.isBlank())
@@ -167,11 +182,12 @@ public class PipelineRunner {
                     corrId, runId, revision, stepName, modelName, latencyMs);
 
             recordFailureSafe(runId, revision, DEFAULT_ATTEMPT, stepName, modelName, latencyMs, ex);
+            recordStepMetrics(stepName, "failure", latencyMs);
             throw new PipelineStepException(ex);
         } catch (Exception ex) {
             long latencyMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000);
             Optional<LlmTelemetrySink.RecordedTelemetry> recorded =
-                    telemetrySink.consume(runId, revision, stepName);
+                    telemetrySink.consume(runId, revision, stepName, corrId);
             String modelName = recorded
                     .map(LlmTelemetrySink.RecordedTelemetry::modelName)
                     .filter(m -> m != null && !m.isBlank())
@@ -183,8 +199,19 @@ public class PipelineRunner {
             IllegalStateException wrapped =
                     new IllegalStateException("Step execution failed: " + stepName, ex);
             recordFailureSafe(runId, revision, DEFAULT_ATTEMPT, stepName, modelName, latencyMs, wrapped);
+            recordStepMetrics(stepName, "failure", latencyMs);
             throw new PipelineStepException(wrapped);
         }
+    }
+
+    private void recordStepMetrics(String stepName, String outcome, long latencyMs) {
+        meterRegistry.counter("contentforge.workflow.steps", "step", stepName, "outcome", outcome)
+                .increment();
+        Timer.builder("contentforge.workflow.step.duration")
+                .tag("step", stepName)
+                .tag("outcome", outcome)
+                .register(meterRegistry)
+                .record(Math.max(0L, latencyMs), TimeUnit.MILLISECONDS);
     }
 
     private static String truncate(String value, int maxLen) {
@@ -222,7 +249,21 @@ public class PipelineRunner {
             AgentStep<Object, Object> step = (AgentStep<Object, Object>) registry.find(stepName)
                     .orElseThrow(() -> new IllegalStateException("Unknown agent step: " + stepName));
             try {
-                runSingleStep(runId, revision, stepName, step, inputPayload, ctx);
+                Map<String, Object> priorArtifacts = new LinkedHashMap<>();
+                if (ctx.priorArtifacts() != null) {
+                    priorArtifacts.putAll(ctx.priorArtifacts());
+                }
+                priorArtifacts.putAll(artifactStore.loadPriorArtifacts(runId, revision));
+                WorkflowContext stepContext = new WorkflowContext(
+                        ctx.runId(),
+                        ctx.tenantId(),
+                        ctx.brandProfileId(),
+                        ctx.brandProfileVersion(),
+                        revision,
+                        inputPayload,
+                        priorArtifacts
+                );
+                runSingleStep(runId, revision, stepName, step, inputPayload, stepContext);
             } catch (PipelineStepException ex) {
                 throw unwrap(ex);
             }
@@ -255,7 +296,6 @@ public class PipelineRunner {
                 .update();
     }
 
-    @Transactional
     public void runSequence(
             UUID runId,
             String tenantId,
@@ -265,8 +305,8 @@ public class PipelineRunner {
             Map<String, Object> inputPayload,
             List<String> stepNames
     ) {
-        log.info("Starting run {} steps={}", runId, stepNames);
-        transitionState(runId, RunState.RUNNING);
+        log.info("workflow.run.started runId={} revision={} stepCount={}", runId, revision, stepNames.size());
+        transitionStateInTransaction(runId, RunState.RUNNING);
 
         try {
             int priorRevision = Math.max(1, revision - 1);
@@ -287,8 +327,8 @@ public class PipelineRunner {
 
                 runSingleStep(runId, revision, stepName, step, inputPayload, ctx);
             }
-            log.info("Completed run {} steps={}", runId, stepNames);
-            transitionState(runId, RunState.PENDING_APPROVAL);
+            log.info("workflow.run.completed runId={} revision={} stepCount={}", runId, revision, stepNames.size());
+            transitionStateInTransaction(runId, RunState.PENDING_APPROVAL);
         } catch (PipelineStepException ex) {
             throw unwrap(ex);
         } catch (RuntimeException ex) {
@@ -298,6 +338,10 @@ public class PipelineRunner {
             recordFailureSafe(runId, revision, DEFAULT_ATTEMPT, "PIPELINE", DEFAULT_MODEL, 0L, ex);
             throw new IllegalStateException("Pipeline execution failed for run " + runId, ex);
         }
+    }
+
+    private void transitionStateInTransaction(UUID runId, RunState state) {
+        transactionTemplate.executeWithoutResult(status -> transitionState(runId, state));
     }
 
     private void recordFailureSafe(

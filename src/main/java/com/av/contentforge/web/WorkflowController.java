@@ -1,11 +1,16 @@
 package com.av.contentforge.web;
 
+import com.av.contentforge.config.AiProperties;
+import com.av.contentforge.orchestrator.ArtifactStore;
 import com.av.contentforge.orchestrator.PipelineRunner;
 import com.av.contentforge.orchestrator.RevisionService;
 import com.av.contentforge.publishers.PublishingService;
 import com.av.contentforge.spi.RunState;
+import com.av.contentforge.spi.WorkflowContext;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.sql.Timestamp;
@@ -18,38 +23,67 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.HandlerMapping;
 
 @RestController
 @RequestMapping("/api/runs")
 public class WorkflowController {
+    private static final Logger log = LoggerFactory.getLogger(WorkflowController.class);
     private static final UUID DEFAULT_BRAND_ID = UUID.fromString("11111111-1111-1111-1111-111111111111");
     private static final List<String> DEFAULT_STEPS = List.of("ResearchAgent", "WriterAgent", "CriticAgent");
     private static final TypeReference<LinkedHashMap<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final JdbcClient jdbc;
+    private final ArtifactStore artifactStore;
     private final PipelineRunner pipelineRunner;
     private final PublishingService publishingService;
     private final ObjectMapper mapper;
     private final RevisionService revisionService;
+    private final TransactionTemplate txTemplate;
+    private final AiProperties aiProperties;
+    private final Executor workflowTaskExecutor;
 
     public WorkflowController(
             JdbcClient jdbc,
+            ArtifactStore artifactStore,
             PipelineRunner pipelineRunner,
             PublishingService publishingService,
             ObjectMapper mapper,
-            RevisionService revisionService
+            RevisionService revisionService,
+            PlatformTransactionManager transactionManager,
+            AiProperties aiProperties,
+            @Qualifier("workflowTaskExecutor") Executor workflowTaskExecutor
     ) {
         this.jdbc = jdbc;
+        this.artifactStore = artifactStore;
         this.pipelineRunner = pipelineRunner;
         this.publishingService = publishingService;
         this.mapper = mapper;
         this.revisionService = revisionService;
+        this.txTemplate = new TransactionTemplate(transactionManager);
+        this.aiProperties = aiProperties;
+        this.workflowTaskExecutor = workflowTaskExecutor;
     }
 
     public record CreateRunRequest(String topicDescription, String contentType) {}
@@ -64,10 +98,46 @@ public class WorkflowController {
 
     private record IdempotencyRecord(String requestHash, int statusCode, Map<String, Object> responseBody) {}
 
+    private record RunSnapshot(RunState state, int activeRevision) {}
+
+    private record RunMetadata(
+            String tenantId,
+            UUID brandProfileId,
+            int brandProfileVersion,
+            String topicDescription
+    ) {}
+
+    private record RevisionClaim(
+            UUID runId,
+            int previousRevision,
+            int nextRevision,
+            String tenantId,
+            UUID brandProfileId,
+            Map<String, Object> inputs,
+            WorkflowContext context
+    ) {}
+
     public static class ConflictException extends RuntimeException {
         public ConflictException(String message) {
             super(message);
         }
+    }
+
+    public static class BudgetExceededException extends RuntimeException {
+        private final String code;
+        private final int currentRevision;
+        private final int maxRevisions;
+
+        public BudgetExceededException(String code, int currentRevision, int maxRevisions, String message) {
+            super(message);
+            this.code = code;
+            this.currentRevision = currentRevision;
+            this.maxRevisions = maxRevisions;
+        }
+
+        public String code() { return code; }
+        public int currentRevision() { return currentRevision; }
+        public int maxRevisions() { return maxRevisions; }
     }
 
     @PostMapping
@@ -88,13 +158,35 @@ public class WorkflowController {
                 .param("input", inputJson)
                 .update();
 
-        pipelineRunner.runSequence(
-                runId, "default", DEFAULT_BRAND_ID, 1, 1,
-                Map.of("topicDescription", req.topicDescription()),
-                DEFAULT_STEPS
-        );
+        pipelineRunner.transitionState(runId, RunState.RUNNING);
+        log.info("workflow.run.queued runId={} contentType={}", runId, req.contentType());
+        try {
+            workflowTaskExecutor.execute(() -> {
+                log.info("workflow.run.worker_started runId={}", runId);
+                try {
+                    pipelineRunner.runSequence(
+                            runId, "default", DEFAULT_BRAND_ID, 1, 1,
+                            Map.of("topicDescription", req.topicDescription()),
+                            DEFAULT_STEPS
+                    );
+                    log.info("workflow.run.worker_completed runId={}", runId);
+                } catch (RuntimeException ex) {
+                    log.error("workflow.run.worker_failed runId={} errorType={}",
+                            runId, ex.getClass().getSimpleName(), ex);
+                    try {
+                        pipelineRunner.transitionState(runId, RunState.FAILED_TERMINAL);
+                    } catch (RuntimeException stateEx) {
+                        log.error("Could not mark failed workflow runId={} as terminal", runId, stateEx);
+                    }
+                }
+            });
+        } catch (TaskRejectedException ex) {
+            log.error("workflow.run.rejected runId={} reason=executor_capacity_exceeded", runId);
+            pipelineRunner.transitionState(runId, RunState.FAILED_TERMINAL);
+            throw ex;
+        }
 
-        return Map.of("runId", runId, "state", RunState.PENDING_APPROVAL);
+        return Map.of("runId", runId, "state", RunState.RUNNING);
     }
 
     @GetMapping("/{runId}")
@@ -102,140 +194,377 @@ public class WorkflowController {
         return loadRunSummary(runId);
     }
 
-    @PostMapping("/{runId}/decision")
-    @Transactional
-    public ResponseEntity<?> decide(
+    @PostMapping("/{runId}/decisions")
+    public ResponseEntity<?> recordDecision(
             @PathVariable UUID runId,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
-            @RequestBody DecisionRequest request
+            @RequestBody Map<String, Object> req
     ) throws Exception {
-        String normalizedKey = (idempotencyKey == null || idempotencyKey.isBlank())
-                ? null
-                : idempotencyKey.trim();
-        String requestHash = normalizedKey == null ? null : hashRequest(request);
+        String action = String.valueOf(req.getOrDefault("action", "")).trim().toUpperCase(Locale.ROOT);
+        if (action.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing action"));
+        }
 
-        // Lock the run before checking/writing idempotency so concurrent bursts serialize cleanly.
-        RunSnapshot snap = lockRun(runId);
+        int expectedRevision = ((Number) req.getOrDefault("expectedRevision", -1)).intValue();
+        String actorId = String.valueOf(req.getOrDefault("actorId", "reviewer-ui"));
+        String notes = req.get("notes") == null ? null : String.valueOf(req.get("notes"));
+        String platform = req.get("platform") == null ? "MOCK_BLOG" : String.valueOf(req.get("platform"));
 
-        if (normalizedKey != null) {
-            Optional<IdempotencyRecord> existing = findIdempotencyRecord(runId, normalizedKey);
+        DecisionRequest decisionRequest = new DecisionRequest(action, actorId, notes, platform, expectedRevision);
+        String requestHash = hashRequest(decisionRequest);
+        String trimmedKey = (idempotencyKey == null || idempotencyKey.isBlank()) ? null : idempotencyKey.trim();
+
+        // Fast-path replay check before locking
+        if (trimmedKey != null) {
+            var existing = findIdempotencyRecord(runId, trimmedKey);
             if (existing.isPresent()) {
                 return responseFromIdempotency(runId, requestHash, existing.get());
             }
         }
 
-        Map<String, Object> result = executeDecisionLocked(runId, snap, request);
-        int statusCode = HttpStatus.OK.value();
-
-        if (normalizedKey != null) {
-            try {
-                insertIdempotencyRecord(runId, normalizedKey, requestHash, statusCode, result);
-            } catch (DataIntegrityViolationException race) {
-                IdempotencyRecord winner = findIdempotencyRecord(runId, normalizedKey)
-                        .orElseThrow(() -> race);
-                return responseFromIdempotency(runId, requestHash, winner);
-            }
-        }
-
-        return ResponseEntity.status(statusCode).body(result);
-    }
-
-    private ResponseEntity<?> responseFromIdempotency(
-            UUID runId,
-            String requestHash,
-            IdempotencyRecord rec
-    ) {
-        if (!rec.requestHash().equals(requestHash)) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "error", "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD",
-                            "runId", runId.toString()
-                    ));
-        }
-        return ResponseEntity.status(rec.statusCode()).body(rec.responseBody());
-    }
-
-    private Map<String, Object> executeDecisionLocked(
-            UUID runId,
-            RunSnapshot snap,
-            DecisionRequest request
-    ) {
-        String action = request.action() == null
-                ? ""
-                : request.action().trim().toUpperCase(Locale.ROOT);
-        if (action.isBlank()) {
-            throw new IllegalArgumentException("Unsupported action: " + request.action());
-        }
-
-        if (request.expectedRevision() != null && !request.expectedRevision().equals(snap.activeRevision())) {
-            throw new ConflictException(
-                    "Stale expectedRevision: expected " + request.expectedRevision()
-                            + ", current " + snap.activeRevision()
+        if ("REQUEST_CHANGES".equals(action)) {
+            return handleRequestChangesDecoupled(
+                    runId, expectedRevision, actorId, notes, decisionRequest, trimmedKey, requestHash
             );
         }
 
-        boolean isTerminal = snap.state() == RunState.APPROVED
-                || snap.state() == RunState.PUBLISHED
-                || snap.state() == RunState.REJECTED;
+        record DecisionOutcome(ResponseEntity<?> replayOrConflict, Map<String, Object> responseBody) {}
 
-        if ("REQUEST_CHANGES".equals(action) && isTerminal) {
-            throw new ConflictException("Cannot REQUEST_CHANGES in terminal state " + snap.state());
+        DecisionOutcome outcome = txTemplate.execute(status -> {
+            RunSnapshot snapshot = lockRun(runId);
+
+            if (trimmedKey != null) {
+                var existingAfterLock = findIdempotencyRecord(runId, trimmedKey);
+                if (existingAfterLock.isPresent()) {
+                    return new DecisionOutcome(
+                            responseFromIdempotency(runId, requestHash, existingAfterLock.get()),
+                            null
+                    );
+                }
+            }
+
+            if (snapshot.state() != RunState.PENDING_APPROVAL || snapshot.activeRevision() != expectedRevision) {
+                throw new ConflictException(
+                        "Stale revision or invalid state: expectedRev=" + expectedRevision
+                                + ", currentRev=" + snapshot.activeRevision()
+                                + ", state=" + snapshot.state()
+                );
+            }
+
+            RunState nextState = switch (action) {
+                case "APPROVE" -> {
+                    pipelineRunner.transitionState(runId, RunState.APPROVED);
+                    publishingService.publishNow(runId, platform);
+                    yield loadRunSnapshot(runId).state();
+                }
+                case "REJECT" -> {
+                    pipelineRunner.transitionState(runId, RunState.REJECTED);
+                    yield RunState.REJECTED;
+                }
+                default -> throw new IllegalArgumentException("Unsupported decision action: " + action);
+            };
+
+            recordApprovalEvent(runId, snapshot.activeRevision(), action, decisionRequest);
+
+            Map<String, Object> responseBody = new LinkedHashMap<>();
+            responseBody.put("runId", runId);
+            responseBody.put("action", action);
+            responseBody.put("actorId", actorId);
+            responseBody.put("notes", notes);
+            responseBody.put("platform", "APPROVE".equals(action) ? platform : null);
+            responseBody.put("state", nextState.name());
+
+            if (trimmedKey != null) {
+                try {
+                    insertIdempotencyRecord(runId, trimmedKey, requestHash, 200, responseBody);
+                } catch (DataIntegrityViolationException dup) {
+                    var winner = findIdempotencyRecord(runId, trimmedKey);
+                    if (winner.isPresent()) {
+                        return new DecisionOutcome(
+                                responseFromIdempotency(runId, requestHash, winner.get()),
+                                null
+                        );
+                    }
+                    throw dup;
+                } catch (Exception e) {
+                    throw new IllegalStateException("Failed to persist idempotency record", e);
+                }
+            }
+
+            return new DecisionOutcome(null, responseBody);
+        });
+
+        if (outcome != null && outcome.replayOrConflict() != null) {
+            return outcome.replayOrConflict();
         }
 
-        if (("APPROVE".equals(action) || "REJECT".equals(action)) && isTerminal) {
-            throw new ConflictException("Cannot " + action + " in terminal state " + snap.state());
+        return ResponseEntity.ok(outcome != null ? outcome.responseBody() : Map.of());
+    }
+
+    private ResponseEntity<?> handleRequestChangesDecoupled(
+            UUID runId,
+            int expectedRevision,
+            String actorId,
+            String notes,
+            DecisionRequest decisionRequest,
+            String trimmedKey,
+            String requestHash
+    ) {
+        Object claimed = txTemplate.execute(status -> {
+            if (trimmedKey != null) {
+                var existingAfterLock = findIdempotencyRecord(runId, trimmedKey);
+                if (existingAfterLock.isPresent()) {
+                    return responseFromIdempotency(runId, requestHash, existingAfterLock.get());
+                }
+            }
+            return claimRequestChangesLocked(runId, expectedRevision, actorId, notes, decisionRequest);
+        });
+
+        if (claimed instanceof ResponseEntity<?> replayOrConflict) {
+            return replayOrConflict;
         }
 
-        recordApprovalEvent(runId, snap.activeRevision(), action, request);
+        RevisionClaim claim = (RevisionClaim) claimed;
 
-        return switch (action) {
-            case "APPROVE" -> {
-                pipelineRunner.transitionState(runId, RunState.APPROVED);
-                String target = request.platform() == null ? "MOCK_BLOG" : request.platform();
-                publishingService.publishNow(runId, target);
-                yield loadRunSummary(runId);
+        // Executed outside any DB transaction / FOR UPDATE lock so live LLM latency cannot exhaust the pool
+        RunState nextState;
+        try {
+            pipelineRunner.runSequence(
+                    runId,
+                    claim.nextRevision(),
+                    DEFAULT_STEPS,
+                    claim.inputs(),
+                    claim.context()
+            );
+            pipelineRunner.transitionState(runId, RunState.PENDING_APPROVAL);
+            nextState = loadRunSnapshot(runId).state();
+        } catch (RuntimeException pipelineEx) {
+            txTemplate.executeWithoutResult(status ->
+                    markRevisionFailed(runId, claim.nextRevision(), pipelineEx.getMessage())
+            );
+            throw pipelineEx;
+        }
+
+        Map<String, Object> responseBody = new LinkedHashMap<>();
+        responseBody.put("runId", runId);
+        responseBody.put("action", "REQUEST_CHANGES");
+        responseBody.put("actorId", actorId);
+        responseBody.put("notes", notes);
+        responseBody.put("platform", null);
+        responseBody.put("activeRevision", claim.nextRevision());
+        responseBody.put("state", nextState.name());
+
+        if (trimmedKey != null) {
+            ResponseEntity<?> replayOrConflict = txTemplate.execute(status -> {
+                try {
+                    insertIdempotencyRecord(runId, trimmedKey, requestHash, 200, responseBody);
+                    return null;
+                } catch (DataIntegrityViolationException dup) {
+                    return findIdempotencyRecord(runId, trimmedKey)
+                            .map(rec -> responseFromIdempotency(runId, requestHash, rec))
+                            .orElseThrow(() -> dup);
+                } catch (Exception e) {
+                    throw new IllegalStateException("Failed to persist idempotency record", e);
+                }
+            });
+            if (replayOrConflict != null) {
+                return replayOrConflict;
             }
-            case "REQUEST_CHANGES" -> {
-                RevisionService.RevisionResult result =
-                        revisionService.requestChanges(runId, request.actorId(), request.notes());
-                Map<String, Object> body = new LinkedHashMap<>();
-                body.put("runId", result.runId());
-                body.put("activeRevision", result.activeRevision());
-                body.put("state", result.state().toString());
-                yield body;
-            }
-            case "REJECT" -> {
-                pipelineRunner.transitionState(runId, RunState.REJECTED);
-                yield loadRunSummary(runId);
-            }
-            default -> throw new IllegalArgumentException("Unsupported action: " + request.action());
-        };
+        }
+
+        return ResponseEntity.ok(responseBody);
+    }
+
+    private RevisionClaim claimRequestChangesLocked(
+            UUID runId,
+            int expectedRevision,
+            String actorId,
+            String notes,
+            DecisionRequest decisionRequest
+    ) {
+        RunSnapshot snapshot = lockRun(runId);
+
+        if (snapshot.state() != RunState.PENDING_APPROVAL || snapshot.activeRevision() != expectedRevision) {
+            throw new ConflictException(
+                    "Stale revision or invalid state: expectedRev=" + expectedRevision
+                            + ", currentRev=" + snapshot.activeRevision()
+                            + ", state=" + snapshot.state()
+            );
+        }
+
+        int maxRevisions = aiProperties.budgets().maxRevisions();
+        if (maxRevisions > 0 && snapshot.activeRevision() >= maxRevisions) {
+            throw new BudgetExceededException(
+                    "MAX_REVISIONS_EXCEEDED",
+                    snapshot.activeRevision(),
+                    maxRevisions,
+                    "Revision limit reached (" + snapshot.activeRevision() + "/" + maxRevisions
+                            + "). Approve or reject the current revision."
+            );
+        }
+
+        int nextRevision = snapshot.activeRevision() + 1;
+
+        jdbc.sql("""
+                UPDATE workflow_runs
+                SET active_revision = :nextRevision, updated_at = NOW()
+                WHERE id = :id
+                """)
+                .param("nextRevision", nextRevision)
+                .param("id", runId)
+                .update();
+
+        pipelineRunner.transitionState(runId, RunState.RUNNING);
+        recordApprovalEvent(runId, snapshot.activeRevision(), "REQUEST_CHANGES", decisionRequest);
+
+        var runMeta = jdbc.sql("""
+                SELECT tenant_id, brand_profile_id, brand_profile_version,
+                       input_payload->>'topicDescription' AS topic_description
+                FROM workflow_runs
+                WHERE id = :id
+                """)
+                .param("id", runId)
+                .query((rs, rowNum) -> new RunMetadata(
+                        rs.getString("tenant_id"),
+                        rs.getObject("brand_profile_id", UUID.class),
+                        rs.getInt("brand_profile_version"),
+                        rs.getString("topic_description")
+                ))
+                .optional()
+                .orElseThrow(() -> new IllegalStateException("Run metadata not found for " + runId));
+
+        Map<String, Object> inputs = new LinkedHashMap<>();
+        String topicDescription = runMeta.topicDescription();
+        inputs.put("topicDescription",
+                topicDescription == null || topicDescription.isBlank() ? "Untitled Topic" : topicDescription);
+        inputs.put("revision", nextRevision);
+        inputs.put("previousRevision", snapshot.activeRevision());
+        inputs.put("reviewerNotes", notes == null ? "" : notes);
+        inputs.put("revisionNotes", notes == null ? "" : notes);
+        inputs.put("requestedBy", actorId);
+
+        Map<String, Object> priorArtifacts = artifactStore.loadPriorArtifacts(runId, snapshot.activeRevision());
+        inputs.put("previousCriticFeedback", priorArtifacts.getOrDefault("CriticAgent", Map.of()));
+
+        WorkflowContext context = new WorkflowContext(
+                runId,
+                runMeta.tenantId(),
+                runMeta.brandProfileId(),
+                runMeta.brandProfileVersion(),
+                nextRevision,
+                inputs,
+                priorArtifacts
+        );
+
+        return new RevisionClaim(
+                runId,
+                snapshot.activeRevision(),
+                nextRevision,
+                runMeta.tenantId(),
+                runMeta.brandProfileId(),
+                inputs,
+                context
+        );
+    }
+
+    private void markRevisionFailed(UUID runId, int revision, String errorMessage) {
+        jdbc.sql("""
+                UPDATE workflow_runs
+                SET state = 'FAILED', updated_at = NOW()
+                WHERE id = :id AND active_revision = :revision
+                """)
+                .param("id", runId)
+                .param("revision", revision)
+                .update();
+    }
+
+    @ExceptionHandler(BudgetExceededException.class)
+    public ResponseEntity<?> handleBudgetExceeded(BudgetExceededException ex, HttpServletRequest request) {
+        UUID runId = extractRunId(request);
+        RunSnapshot latest = runId != null ? loadRunSnapshotOrNull(runId) : null;
+
+        if (isUiRequest(request) && runId != null) {
+            int activeRev = latest != null ? latest.activeRevision() : ex.currentRevision();
+            String state = latest != null ? latest.state().name() : RunState.PENDING_APPROVAL.name();
+            String html = """
+                <div class='rounded-lg bg-amber-50 border border-amber-300 px-3 py-2 text-xs text-amber-900 flex items-center justify-between gap-3'
+                     data-active-revision='%d'
+                     data-state='%s'>
+                  <div>
+                    <strong>Revision cap reached:</strong> %s
+                  </div>
+                </div>
+                """.formatted(activeRev, escapeHtml(state), escapeHtml(ex.getMessage()));
+
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .header("HX-Retarget", "#decision-feedback")
+                    .header("HX-Reswap", "innerHTML")
+                    .contentType(MediaType.TEXT_HTML)
+                    .body(html);
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", ex.code());
+        body.put("message", ex.getMessage());
+        body.put("currentRevision", ex.currentRevision());
+        body.put("maxRevisions", ex.maxRevisions());
+        if (runId != null) {
+            body.put("runId", runId.toString());
+        }
+        if (latest != null) {
+            body.put("state", latest.state().name());
+        }
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
     @ExceptionHandler(ConflictException.class)
-    public ResponseEntity<?> handleConflict(ConflictException ex) {
-        return ResponseEntity.status(HttpStatus.CONFLICT)
-                .body(Map.of("error", "CONFLICT", "message", ex.getMessage()));
+    public ResponseEntity<?> handleConflict(ConflictException ex, HttpServletRequest request) {
+        UUID runId = extractRunId(request);
+        if (isUiRequest(request) && runId != null) {
+            return conflictHtmlResponse(runId, ex.getMessage(), null, null);
+        }
+        RunSnapshot latest = runId != null ? loadRunSnapshotOrNull(runId) : null;
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", "Conflict");
+        body.put("message", ex.getMessage());
+        if (latest != null) {
+            body.put("state", latest.state().name());
+            body.put("activeRevision", latest.activeRevision());
+        }
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
     @ExceptionHandler(IllegalStateException.class)
-    public ResponseEntity<?> handleIllegalState(IllegalStateException ex) {
-        if (ex.getMessage() != null && ex.getMessage().startsWith("Invalid transition:")) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of("error", "STATE_CONFLICT", "message", ex.getMessage()));
+    public ResponseEntity<?> handleIllegalState(IllegalStateException ex, HttpServletRequest request) {
+        String msg = ex.getMessage();
+        boolean isStateConflict = msg != null && (
+                msg.startsWith("Invalid transition:")
+                        || msg.startsWith("Run not publishable in state:")
+        );
+        if (isStateConflict) {
+            UUID runId = extractRunId(request);
+            if (isUiRequest(request) && runId != null) {
+                return conflictHtmlResponse(runId, msg, null, null);
+            }
+            RunSnapshot latest = runId != null ? loadRunSnapshotOrNull(runId) : null;
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "STATE_CONFLICT");
+            body.put("message", msg);
+            if (latest != null) {
+                body.put("state", latest.state().name());
+                body.put("activeRevision", latest.activeRevision());
+            }
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
         }
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("error", "INTERNAL_ERROR", "message", ex.getMessage()));
+                .body(Map.of("error", "INTERNAL_ERROR", "message", msg != null ? msg : "Internal server error"));
     }
 
-    private record RunSnapshot(RunState state, int activeRevision) {}
-
-    private RunSnapshot lockRun(UUID runId) {
+    private RunSnapshot loadRunSnapshot(UUID runId) {
         return jdbc.sql("""
             SELECT state, active_revision
             FROM workflow_runs
             WHERE id = :id
-            FOR UPDATE
             """)
                 .param("id", runId)
                 .query((rs, rowNum) -> new RunSnapshot(
@@ -243,6 +572,21 @@ public class WorkflowController {
                         rs.getInt("active_revision")
                 ))
                 .single();
+    }
+
+    private RunSnapshot loadRunSnapshotOrNull(UUID runId) {
+        return jdbc.sql("""
+            SELECT state, active_revision
+            FROM workflow_runs
+            WHERE id = :id
+            """)
+                .param("id", runId)
+                .query((rs, rowNum) -> new RunSnapshot(
+                        RunState.valueOf(rs.getString("state")),
+                        rs.getInt("active_revision")
+                ))
+                .optional()
+                .orElse(null);
     }
 
     private Optional<IdempotencyRecord> findIdempotencyRecord(UUID runId, String key) {
@@ -354,5 +698,141 @@ public class WorkflowController {
             return ts.toInstant().toString();
         }
         return raw.toString();
+    }
+
+    private ResponseEntity<String> conflictHtmlResponse(
+            UUID runId,
+            String message,
+            Integer fallbackRevision,
+            String fallbackState
+    ) {
+        RunSnapshot latest = loadRunSnapshotOrNull(runId);
+
+        int activeRevision = latest != null
+                ? latest.activeRevision()
+                : (fallbackRevision != null ? fallbackRevision : -1);
+        String state = latest != null
+                ? latest.state().name()
+                : (fallbackState != null ? fallbackState : "UNKNOWN");
+
+        String safeMessage = escapeHtml(message != null ? message : "Conflict detected.");
+        String safeState = escapeHtml(state);
+
+        String html = """
+            <div class='rounded-lg bg-amber-50 border border-amber-300 px-3 py-2 text-xs text-amber-900 flex items-center justify-between gap-3'
+                 data-active-revision='%d'
+                 data-state='%s'>
+              <div>
+                <strong>Revision conflict (409):</strong> %s
+                <span>(Latest: rev %d, %s)</span>
+              </div>
+              <button type='button'
+                      id='reload-latest-revision-btn'
+                      class='shrink-0 rounded bg-amber-900 px-2.5 py-1 text-white font-medium hover:bg-amber-800'>
+                Reload latest
+              </button>
+            </div>
+            """.formatted(activeRevision, safeState, safeMessage, activeRevision, safeState);
+
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .header("HX-Retarget", "#decision-feedback")
+                .header("HX-Reswap", "innerHTML")
+                .contentType(MediaType.TEXT_HTML)
+                .body(html);
+    }
+
+    private static String escapeHtml(String value) {
+        if (value == null) return "";
+        return value
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
+    }
+
+    private UUID extractRunId(HttpServletRequest request) {
+        Object attr = request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE);
+        if (attr instanceof Map<?, ?> uriVars) {
+            Object rawId = uriVars.get("runId");
+            if (rawId != null) {
+                try {
+                    return UUID.fromString(rawId.toString());
+                } catch (IllegalArgumentException ignored) {
+                    // Fall through to URI parse
+                }
+            }
+        }
+
+        String uri = request.getRequestURI();
+        if (uri != null) {
+            String[] parts = uri.split("/");
+            for (int i = 0; i < parts.length - 1; i++) {
+                if ("runs".equals(parts[i])) {
+                    try {
+                        return UUID.fromString(parts[i + 1]);
+                    } catch (IllegalArgumentException ignored) {
+                        return null;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean isUiRequest(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        if (uri != null && uri.startsWith("/ui/")) {
+            return true;
+        }
+        return "true".equalsIgnoreCase(request.getHeader("HX-Request"));
+    }
+
+    private void attachDecisionRecordedTrigger(
+            HttpHeaders headers,
+            RunSnapshot latest,
+            String action
+    ) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("state", latest.state().name());
+        payload.put("activeRevision", latest.activeRevision());
+        payload.put("action", action);
+
+        Map<String, Object> trigger = Map.of("decisionRecorded", payload);
+        try {
+            headers.set("HX-Trigger", mapper.writeValueAsString(trigger));
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Failed to serialize HX-Trigger header", ex);
+        }
+    }
+
+    private RunSnapshot lockRun(UUID runId) {
+        return jdbc.sql("""
+            SELECT state, active_revision
+            FROM workflow_runs
+            WHERE id = :id
+            FOR UPDATE
+            """)
+                .param("id", runId)
+                .query((rs, rowNum) -> new RunSnapshot(
+                        RunState.valueOf(rs.getString("state")),
+                        rs.getInt("active_revision")
+                ))
+                .single();
+    }
+
+    private ResponseEntity<?> responseFromIdempotency(
+            UUID runId,
+            String requestHash,
+            IdempotencyRecord record
+    ) {
+        if (!record.requestHash().equals(requestHash)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of(
+                            "error", "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD",
+                            "runId", runId.toString()
+                    ));
+        }
+        return ResponseEntity.status(record.statusCode()).body(record.responseBody());
     }
 }

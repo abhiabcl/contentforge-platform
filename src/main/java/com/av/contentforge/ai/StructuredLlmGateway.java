@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -61,12 +62,23 @@ public class StructuredLlmGateway {
 
     public static AutoCloseable withStepContext(UUID runId, int revision, String stepName) {
         StepContext previous = STEP_CONTEXT.get();
-        STEP_CONTEXT.set(StepContext.of(runId, revision, stepName));
+        StepContext context = StepContext.of(runId, revision, stepName);
+        var previousMdc = MDC.getCopyOfContextMap();
+        STEP_CONTEXT.set(context);
+        MDC.put("correlationId", context.correlationId());
+        MDC.put("runId", runId == null ? "" : runId.toString());
+        MDC.put("revision", Integer.toString(revision));
+        MDC.put("stepName", stepName);
         return () -> {
             if (previous != null) {
                 STEP_CONTEXT.set(previous);
             } else {
                 STEP_CONTEXT.remove();
+            }
+            if (previousMdc == null) {
+                MDC.clear();
+            } else {
+                MDC.setContextMap(previousMdc);
             }
         };
     }
@@ -85,14 +97,16 @@ public class StructuredLlmGateway {
         while (true) {
             attempt++;
             Instant start = Instant.now();
-            log.info("[LLM] start corrId={} runId={} rev={} step={} model={} attempt={}/{} promptChars={}",
+            log.info("[LLM] start corrId={} runId={} rev={} step={} model={} responseType={} attempt={}/{} systemPromptChars={} userPromptChars={}",
                     corrId,
                     ctx != null ? ctx.runId() : null,
                     ctx != null ? ctx.revision() : null,
                     ctx != null ? ctx.stepName() : null,
                     modelName,
+                    responseType.getSimpleName(),
                     attempt,
                     MAX_TRANSIENT_RETRIES + 1,
+                    systemPrompt.length(),
                     userPrompt.length());
 
             try {
@@ -123,13 +137,14 @@ public class StructuredLlmGateway {
                         ? usage.getCompletionTokens()
                         : 0;
 
-                log.info("[LLM] completed corrId={} genId={} runId={} rev={} step={} model={} attempt={} elapsedMs={} promptTokens={} completionTokens={}",
+                log.info("[LLM] completed corrId={} genId={} runId={} rev={} step={} model={} responseType={} attempt={} elapsedMs={} promptTokens={} completionTokens={}",
                         corrId,
                         genId,
                         ctx != null ? ctx.runId() : null,
                         ctx != null ? ctx.revision() : null,
                         ctx != null ? ctx.stepName() : null,
                         modelName,
+                        responseType.getSimpleName(),
                         attempt,
                         elapsed.toMillis(),
                         promptTokens,

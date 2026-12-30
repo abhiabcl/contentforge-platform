@@ -9,6 +9,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -16,6 +18,8 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class CriticAgent implements AgentStep<CriticInput, CriticOutput> {
+
+    private static final Logger log = LoggerFactory.getLogger(CriticAgent.class);
 
     private static final String SYSTEM_PROMPT = """
             You are CriticAgent. Review the drafted content against the research sources
@@ -75,6 +79,15 @@ public class CriticAgent implements AgentStep<CriticInput, CriticOutput> {
         WriterOutput draft = input != null ? input.draft() : null;
         ResearchOutput research = input != null ? input.research() : null;
 
+        log.info("[AGENT] start name={} runId={} revision={} provider={} model={} draftChars={} researchSources={}",
+                agentName(),
+                context != null ? context.runId() : null,
+                context != null ? context.activeRevision() : null,
+                aiProps != null ? aiProps.provider() : null,
+                aiProps != null ? aiProps.models().critic() : null,
+                draft != null && draft.bodyMarkdown() != null ? draft.bodyMarkdown().length() : 0,
+                research != null && research.sources() != null ? research.sources().size() : 0);
+
         if (isLiveProvider() && criticChatClient != null) {
             StringBuilder userPrompt = new StringBuilder();
             userPrompt.append("Draft:\n").append(draft).append("\n\n");
@@ -82,16 +95,24 @@ public class CriticAgent implements AgentStep<CriticInput, CriticOutput> {
 
             StructuredLlmGateway.LlmResult<CriticOutput> result = gateway.callStructured(
                     criticChatClient,
-                    aiProps.models().critic(),
                     SYSTEM_PROMPT,
                     userPrompt.toString(),
+                    aiProps.models().critic(),
                     CriticOutput.class
             );
 
             if (context != null) {
                 telemetrySink.record(context.runId(), context.activeRevision(), agentName(), result);
             }
-            return result.value();
+            CriticOutput output = result.value();
+            log.info("[AGENT] completed name={} runId={} revision={} passed={} score={} issues={}",
+                    agentName(),
+                    context != null ? context.runId() : null,
+                    context != null ? context.activeRevision() : null,
+                    output.passed(),
+                    output.groundednessScore(),
+                    output.issues() != null ? output.issues().size() : 0);
+            return output;
         }
 
         List<String> issues = new ArrayList<>();
@@ -107,7 +128,15 @@ public class CriticAgent implements AgentStep<CriticInput, CriticOutput> {
         boolean passed = issues.isEmpty();
         double score = passed ? 0.95 : 0.0;
 
-        return new CriticOutput(passed, score, List.copyOf(issues));
+        CriticOutput output = new CriticOutput(passed, score, List.copyOf(issues));
+        log.info("[AGENT] fallback name={} runId={} revision={} passed={} issues={} reason={}",
+                agentName(),
+                context != null ? context.runId() : null,
+                context != null ? context.activeRevision() : null,
+                passed,
+                issues.size(),
+                criticChatClient == null ? "chat_client_unavailable" : "non_live_provider");
+        return output;
     }
 
     private boolean isLiveProvider() {
