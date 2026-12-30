@@ -1,9 +1,13 @@
 package com.av.contentforge.web;
 
-import com.av.contentforge.config.AiProperties;
+import com.av.contentforge.config.LlmConfiguration;
+import com.av.contentforge.config.LlmSettingsService;
+import com.av.contentforge.config.ContentForgeAiProperties;
 import com.av.contentforge.orchestrator.ArtifactStore;
 import com.av.contentforge.orchestrator.PipelineRunner;
 import com.av.contentforge.orchestrator.RevisionService;
+import com.av.contentforge.publishers.PublisherConfigurationService;
+import com.av.contentforge.publishers.PublisherConfigurationService.PublisherConfiguration;
 import com.av.contentforge.publishers.PublishingService;
 import com.av.contentforge.spi.RunState;
 import com.av.contentforge.spi.WorkflowContext;
@@ -58,10 +62,12 @@ public class WorkflowController {
     private final ArtifactStore artifactStore;
     private final PipelineRunner pipelineRunner;
     private final PublishingService publishingService;
+    private final PublisherConfigurationService publisherConfigurationService;
     private final ObjectMapper mapper;
     private final RevisionService revisionService;
     private final TransactionTemplate txTemplate;
-    private final AiProperties aiProperties;
+    private final ContentForgeAiProperties aiProperties;
+    private final LlmSettingsService llmSettingsService;
     private final Executor workflowTaskExecutor;
 
     public WorkflowController(
@@ -69,24 +75,32 @@ public class WorkflowController {
             ArtifactStore artifactStore,
             PipelineRunner pipelineRunner,
             PublishingService publishingService,
+            PublisherConfigurationService publisherConfigurationService,
             ObjectMapper mapper,
             RevisionService revisionService,
             PlatformTransactionManager transactionManager,
-            AiProperties aiProperties,
+            ContentForgeAiProperties aiProperties,
+            LlmSettingsService llmSettingsService,
             @Qualifier("workflowTaskExecutor") Executor workflowTaskExecutor
     ) {
         this.jdbc = jdbc;
         this.artifactStore = artifactStore;
         this.pipelineRunner = pipelineRunner;
         this.publishingService = publishingService;
+        this.publisherConfigurationService = publisherConfigurationService;
         this.mapper = mapper;
         this.revisionService = revisionService;
         this.txTemplate = new TransactionTemplate(transactionManager);
         this.aiProperties = aiProperties;
+        this.llmSettingsService = llmSettingsService;
         this.workflowTaskExecutor = workflowTaskExecutor;
     }
 
-    public record CreateRunRequest(String topicDescription, String contentType) {}
+    public record CreateRunRequest(
+            String topicDescription,
+            String contentType,
+            List<String> targetPlatforms
+    ) {}
 
     public record DecisionRequest(
             String action,
@@ -98,13 +112,14 @@ public class WorkflowController {
 
     private record IdempotencyRecord(String requestHash, int statusCode, Map<String, Object> responseBody) {}
 
-    private record RunSnapshot(RunState state, int activeRevision) {}
+    private record RunSnapshot(RunState state, int activeRevision, int maxRevisions) {}
 
     private record RunMetadata(
             String tenantId,
             UUID brandProfileId,
             int brandProfileVersion,
-            String topicDescription
+            String topicDescription,
+            String inputPayloadJson
     ) {}
 
     private record RevisionClaim(
@@ -142,31 +157,63 @@ public class WorkflowController {
 
     @PostMapping
     public Map<String, Object> createAndRun(@RequestBody CreateRunRequest req) throws Exception {
+        if (req == null || req.topicDescription() == null || req.topicDescription().isBlank()) {
+            throw new IllegalArgumentException("Topic description is required.");
+        }
+        String contentType = req.contentType() == null || req.contentType().isBlank()
+                ? "BOTH"
+                : req.contentType().trim().toUpperCase(Locale.ROOT);
+        if (!List.of("BLOG", "SOCIAL", "BOTH").contains(contentType)) {
+            throw new IllegalArgumentException("Content type must be BLOG, SOCIAL, or BOTH.");
+        }
+        List<PublisherConfiguration> selectedTargets =
+                publisherConfigurationService.resolveTargets(req.targetPlatforms());
+        List<String> targetPlatforms = selectedTargets.stream()
+                .map(PublisherConfiguration::platform)
+                .toList();
+        Map<String, Object> workflowInputs = new LinkedHashMap<>();
+        workflowInputs.put("topicDescription", req.topicDescription().trim());
+        workflowInputs.put("contentType", contentType);
+        workflowInputs.put("targetPlatforms", targetPlatforms);
+        workflowInputs.put("platformProfiles", publisherConfigurationService.generationProfiles(selectedTargets));
+        LlmConfiguration activeLlmConfiguration = llmSettingsService.activeConfiguration().orElse(null);
+        if (activeLlmConfiguration != null) {
+            workflowInputs.put("llmConfigVersion", activeLlmConfiguration.version());
+            workflowInputs.put("llmMaxRevisions", activeLlmConfiguration.maxRevisions());
+            workflowInputs.put("llmMaxRunCostUsd", activeLlmConfiguration.maxRunCostUsd());
+        }
+
         UUID runId = UUID.randomUUID();
-        String inputJson = mapper.writeValueAsString(Map.of("topicDescription", req.topicDescription()));
+        String inputJson = mapper.writeValueAsString(workflowInputs);
+        String targetsJson = mapper.writeValueAsString(targetPlatforms);
 
         jdbc.sql("""
             INSERT INTO workflow_runs (
-                id, tenant_id, brand_profile_id, brand_profile_version, state, content_type, input_payload
+                id, tenant_id, brand_profile_id, brand_profile_version, state,
+                content_type, target_platforms, input_payload
             ) VALUES (
-                :id, 'default', :brandId, 1, 'CREATED', :contentType, CAST(:input AS jsonb)
+                :id, 'default', :brandId, 1, 'CREATED', :contentType,
+                CAST(:targetPlatforms AS jsonb), CAST(:input AS jsonb)
             )
             """)
                 .param("id", runId)
                 .param("brandId", DEFAULT_BRAND_ID)
-                .param("contentType", req.contentType() == null ? "BOTH" : req.contentType())
+                .param("contentType", contentType)
+                .param("targetPlatforms", targetsJson)
                 .param("input", inputJson)
                 .update();
 
         pipelineRunner.transitionState(runId, RunState.RUNNING);
-        log.info("workflow.run.queued runId={} contentType={}", runId, req.contentType());
+        log.info("workflow.run.queued runId={} contentType={} llmConfigVersion={}",
+                runId, req.contentType(),
+                activeLlmConfiguration == null ? "startup-config" : activeLlmConfiguration.version());
         try {
             workflowTaskExecutor.execute(() -> {
                 log.info("workflow.run.worker_started runId={}", runId);
                 try {
                     pipelineRunner.runSequence(
                             runId, "default", DEFAULT_BRAND_ID, 1, 1,
-                            Map.of("topicDescription", req.topicDescription()),
+                            workflowInputs,
                             DEFAULT_STEPS
                     );
                     log.info("workflow.run.worker_completed runId={}", runId);
@@ -186,12 +233,34 @@ public class WorkflowController {
             throw ex;
         }
 
-        return Map.of("runId", runId, "state", RunState.RUNNING);
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("runId", runId);
+        response.put("state", RunState.RUNNING);
+        response.put("targetPlatforms", targetPlatforms);
+        return response;
     }
 
     @GetMapping("/{runId}")
     public Map<String, Object> getRun(@PathVariable UUID runId) {
         return loadRunSummary(runId);
+    }
+
+    @PostMapping("/{runId}/publish/retry")
+    public ResponseEntity<?> retryPublishing(@PathVariable UUID runId) {
+        RunState state = loadRunSnapshot(runId).state();
+        if (state != RunState.PARTIAL_FAILURE
+                && state != RunState.FAILED_PUBLISH
+                && state != RunState.PUBLISHING) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("error", "Publishing can be retried only for a failed, partial, or expired in-progress publish."));
+        }
+        Map<String, com.av.contentforge.spi.PublishResult> results =
+                publishingService.publishSelectedTargets(runId);
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("runId", runId);
+        response.put("state", loadRunSnapshot(runId).state().name());
+        response.put("platforms", results);
+        return ResponseEntity.ok(response);
     }
 
     @PostMapping("/{runId}/decisions")
@@ -254,8 +323,7 @@ public class WorkflowController {
             RunState nextState = switch (action) {
                 case "APPROVE" -> {
                     pipelineRunner.transitionState(runId, RunState.APPROVED);
-                    publishingService.publishNow(runId, platform);
-                    yield loadRunSnapshot(runId).state();
+                    yield RunState.APPROVED;
                 }
                 case "REJECT" -> {
                     pipelineRunner.transitionState(runId, RunState.REJECTED);
@@ -298,7 +366,21 @@ public class WorkflowController {
             return outcome.replayOrConflict();
         }
 
-        return ResponseEntity.ok(outcome != null ? outcome.responseBody() : Map.of());
+        if (outcome == null || outcome.responseBody() == null) {
+            return ResponseEntity.ok(Map.of());
+        }
+        Map<String, Object> responseBody = outcome.responseBody();
+        if ("APPROVE".equals(action)) {
+            Map<String, com.av.contentforge.spi.PublishResult> publishResults =
+                    publishingService.publishSelectedTargets(runId);
+            responseBody.remove("platform");
+            responseBody.put("platforms", publishResults);
+            responseBody.put("state", loadRunSnapshot(runId).state().name());
+            if (trimmedKey != null) {
+                updateIdempotencyResponse(runId, trimmedKey, responseBody);
+            }
+        }
+        return ResponseEntity.ok(responseBody);
     }
 
     private ResponseEntity<?> handleRequestChangesDecoupled(
@@ -392,7 +474,7 @@ public class WorkflowController {
             );
         }
 
-        int maxRevisions = aiProperties.budgets().maxRevisions();
+        int maxRevisions = snapshot.maxRevisions();
         if (maxRevisions > 0 && snapshot.activeRevision() >= maxRevisions) {
             throw new BudgetExceededException(
                     "MAX_REVISIONS_EXCEEDED",
@@ -419,7 +501,8 @@ public class WorkflowController {
 
         var runMeta = jdbc.sql("""
                 SELECT tenant_id, brand_profile_id, brand_profile_version,
-                       input_payload->>'topicDescription' AS topic_description
+                       input_payload->>'topicDescription' AS topic_description,
+                       input_payload::text AS input_payload_json
                 FROM workflow_runs
                 WHERE id = :id
                 """)
@@ -428,15 +511,24 @@ public class WorkflowController {
                         rs.getString("tenant_id"),
                         rs.getObject("brand_profile_id", UUID.class),
                         rs.getInt("brand_profile_version"),
-                        rs.getString("topic_description")
+                        rs.getString("topic_description"),
+                        rs.getString("input_payload_json")
                 ))
                 .optional()
                 .orElseThrow(() -> new IllegalStateException("Run metadata not found for " + runId));
 
-        Map<String, Object> inputs = new LinkedHashMap<>();
+        Map<String, Object> inputs = readInputPayload(runMeta.inputPayloadJson());
         String topicDescription = runMeta.topicDescription();
         inputs.put("topicDescription",
                 topicDescription == null || topicDescription.isBlank() ? "Untitled Topic" : topicDescription);
+        if (!(inputs.get("targetPlatforms") instanceof List<?>)) {
+            inputs.put("targetPlatforms", List.of("MOCK_BLOG"));
+        }
+        if (!(inputs.get("platformProfiles") instanceof List<?>)) {
+            List<PublisherConfiguration> defaultTargets =
+                    publisherConfigurationService.resolveTargets(List.of("MOCK_BLOG"));
+            inputs.put("platformProfiles", publisherConfigurationService.generationProfiles(defaultTargets));
+        }
         inputs.put("revision", nextRevision);
         inputs.put("previousRevision", snapshot.activeRevision());
         inputs.put("reviewerNotes", notes == null ? "" : notes);
@@ -470,7 +562,9 @@ public class WorkflowController {
     private void markRevisionFailed(UUID runId, int revision, String errorMessage) {
         jdbc.sql("""
                 UPDATE workflow_runs
-                SET state = 'FAILED', updated_at = NOW()
+                SET state = 'FAILED_TERMINAL',
+                    row_version = row_version + 1,
+                    updated_at = NOW()
                 WHERE id = :id AND active_revision = :revision
                 """)
                 .param("id", runId)
@@ -560,30 +654,55 @@ public class WorkflowController {
                 .body(Map.of("error", "INTERNAL_ERROR", "message", msg != null ? msg : "Internal server error"));
     }
 
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<?> handleInvalidRequest(IllegalArgumentException ex) {
+        return ResponseEntity.badRequest().body(Map.of(
+                "error", "INVALID_REQUEST",
+                "message", ex.getMessage() == null ? "Invalid request." : ex.getMessage()
+        ));
+    }
+
+    private Map<String, Object> readInputPayload(String json) {
+        if (json == null || json.isBlank()) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            return mapper.readValue(json, MAP_TYPE);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Failed to parse stored workflow input payload", ex);
+        }
+    }
+
     private RunSnapshot loadRunSnapshot(UUID runId) {
         return jdbc.sql("""
-            SELECT state, active_revision
+            SELECT state, active_revision,
+                   COALESCE((input_payload->>'llmMaxRevisions')::int, :defaultMaxRevisions) AS max_revisions
             FROM workflow_runs
             WHERE id = :id
             """)
                 .param("id", runId)
+                .param("defaultMaxRevisions", aiProperties.budgets().maxRevisions())
                 .query((rs, rowNum) -> new RunSnapshot(
-                        RunState.valueOf(rs.getString("state")),
-                        rs.getInt("active_revision")
+                        RunState.fromPersisted(rs.getString("state")),
+                        rs.getInt("active_revision"),
+                        rs.getInt("max_revisions")
                 ))
                 .single();
     }
 
     private RunSnapshot loadRunSnapshotOrNull(UUID runId) {
         return jdbc.sql("""
-            SELECT state, active_revision
+            SELECT state, active_revision,
+                   COALESCE((input_payload->>'llmMaxRevisions')::int, :defaultMaxRevisions) AS max_revisions
             FROM workflow_runs
             WHERE id = :id
             """)
                 .param("id", runId)
+                .param("defaultMaxRevisions", aiProperties.budgets().maxRevisions())
                 .query((rs, rowNum) -> new RunSnapshot(
-                        RunState.valueOf(rs.getString("state")),
-                        rs.getInt("active_revision")
+                        RunState.fromPersisted(rs.getString("state")),
+                        rs.getInt("active_revision"),
+                        rs.getInt("max_revisions")
                 ))
                 .optional()
                 .orElse(null);
@@ -634,6 +753,23 @@ public class WorkflowController {
                 .param("status", statusCode)
                 .param("json", json)
                 .update();
+    }
+
+    private void updateIdempotencyResponse(
+            UUID runId,
+            String key,
+            Map<String, Object> responseBody
+    ) throws Exception {
+        String json = mapper.writeValueAsString(responseBody);
+        txTemplate.executeWithoutResult(status -> jdbc.sql("""
+                UPDATE decision_idempotency
+                SET response_json = CAST(:json AS jsonb)
+                WHERE run_id = :runId AND idempotency_key = :key
+                """)
+                .param("json", json)
+                .param("runId", runId)
+                .param("key", key)
+                .update());
     }
 
     private String hashRequest(DecisionRequest req) throws Exception {
@@ -808,15 +944,18 @@ public class WorkflowController {
 
     private RunSnapshot lockRun(UUID runId) {
         return jdbc.sql("""
-            SELECT state, active_revision
+            SELECT state, active_revision,
+                   COALESCE((input_payload->>'llmMaxRevisions')::int, :defaultMaxRevisions) AS max_revisions
             FROM workflow_runs
             WHERE id = :id
             FOR UPDATE
             """)
                 .param("id", runId)
+                .param("defaultMaxRevisions", aiProperties.budgets().maxRevisions())
                 .query((rs, rowNum) -> new RunSnapshot(
-                        RunState.valueOf(rs.getString("state")),
-                        rs.getInt("active_revision")
+                        RunState.fromPersisted(rs.getString("state")),
+                        rs.getInt("active_revision"),
+                        rs.getInt("max_revisions")
                 ))
                 .single();
     }

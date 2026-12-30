@@ -1,5 +1,7 @@
 package com.av.contentforge.spi;
 
+import java.util.Locale;
+
 public enum RunState {
     CREATED,
     RUNNING,
@@ -14,6 +16,17 @@ public enum RunState {
     FAILED_TERMINAL,
     REJECTED,
     CANCELLED;
+
+    public static RunState fromPersisted(String value) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Persisted workflow state is required.");
+        }
+        String normalized = value.trim().toUpperCase(Locale.ROOT);
+        if ("FAILED".equals(normalized)) {
+            return FAILED_TERMINAL;
+        }
+        return valueOf(normalized);
+    }
 
     public boolean canTransitionTo(RunState next) {
         return switch (this) {

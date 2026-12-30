@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ContentForge Studio — LLM Settings</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900">
+<header class="border-b border-slate-200 bg-white px-4 py-3">
+    <div class="mx-auto flex max-w-4xl items-center justify-between">
+        <h1 class="text-base font-semibold">LLM Settings</h1>
+        <a href="/ui/runs" class="text-xs font-medium text-blue-700 hover:text-blue-900">Back to Recent Runs</a>
+    </div>
+</header>
+
+<main class="mx-auto max-w-4xl space-y-4 p-4">
+    <div class="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+        This is a global administrator setting. Protect this page and its network path with deployment access controls.
+        Saving creates an immutable version immediately; new runs use the active version, while existing runs and revisions retain theirs.
+        Connection tests send a real provider request and may incur usage charges.
+    </div>
+    <div class="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900">
+        API credentials are encrypted at rest and never shown again. Set
+        <code>LLM_CREDENTIALS_ENCRYPTION_KEY</code> to a base64-encoded 32-byte key before saving credentials.
+        Keep it outside the database/source control and back it up securely.
+    </div>
+    <div th:if="${llmSuccess != null}"
+         class="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800"
+         role="status" th:text="${llmSuccess}">Settings saved.</div>
+    <div th:if="${llmError != null}"
+         class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800"
+         role="alert" th:text="${llmError}">Settings could not be saved.</div>
+
+    <form method="post" action="/ui/llm"
+          class="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm md:grid-cols-2">
+        <div class="md:col-span-2">
+            <h2 class="text-sm font-semibold">OpenAI-compatible endpoint</h2>
+            <p class="mt-1 text-[11px] text-slate-500">
+                OpenAI, OpenRouter, and compatible APIs are supported. HTTPS is required except for localhost development.
+            </p>
+        </div>
+        <label class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+            <span>Endpoint base URL</span>
+            <input type="url" name="endpointUrl" required maxlength="1000"
+                   th:value="${settings.endpointUrl}"
+                   placeholder="https://api.openai.com/v1"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Research model</span>
+            <input type="text" name="researchModel" required maxlength="160"
+                   th:value="${settings.researchModel}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Writer model</span>
+            <input type="text" name="writerModel" required maxlength="160"
+                   th:value="${settings.writerModel}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+            <span>Critic model</span>
+            <input type="text" name="criticModel" required maxlength="160"
+                   th:value="${settings.criticModel}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Temperature (0–2)</span>
+            <input type="number" name="temperature" required min="0" max="2" step="0.01"
+                   th:value="${settings.temperature}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Top-p (0–1)</span>
+            <input type="number" name="topP" required min="0" max="1" step="0.01"
+                   th:value="${settings.topP}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Maximum response tokens</span>
+            <input type="number" name="maxTokens" required min="1" max="100000"
+                   th:value="${settings.maxTokens}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Request timeout (seconds)</span>
+            <input type="number" name="requestTimeoutSeconds" required min="5" max="600"
+                   th:value="${settings.requestTimeoutSeconds}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Retries (0–5)</span>
+            <input type="number" name="maxRetries" required min="0" max="5"
+                   th:value="${settings.maxRetries}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Maximum revisions per run (0 = unlimited)</span>
+            <input type="number" name="maxRevisions" required min="0" max="20"
+                   th:value="${settings.maxRevisions}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+            <span>Optional maximum run cost (USD)</span>
+            <input type="number" name="maxRunCostUsd" min="0" max="10000" step="0.01"
+                   th:value="${settings.maxRunCostUsd}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+            <span class="block font-normal text-slate-500">
+                Stored with the configuration. Automatic cost enforcement is not available until provider/model pricing is configured.
+            </span>
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
+            <span>API key</span>
+            <input type="password" name="apiKey" maxlength="4000" autocomplete="new-password"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2"
+                   placeholder="Leave blank to keep the saved credential">
+            <span class="block font-normal text-slate-500"
+                  th:text="${credentialConfigured ? 'A credential is configured; its value is not displayed.' : 'No credential is currently configured.'}">
+                Credential status
+            </span>
+        </label>
+        <label class="flex items-center gap-2 text-xs text-rose-700 md:col-span-2">
+            <input type="checkbox" name="clearApiKey" value="true"
+                   class="rounded border-slate-300 text-rose-600 focus:ring-rose-500">
+            Remove saved API credential
+        </label>
+        <div class="flex flex-wrap items-center justify-end gap-2 md:col-span-2">
+            <button type="submit"
+                    class="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700">
+                Save new version
+            </button>
+        </div>
+    </form>
+
+    <form method="post" action="/ui/llm/test"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+        <div>
+            <h2 class="text-sm font-semibold">Test active settings</h2>
+            <p class="text-[11px] text-slate-500">Sends a short prompt using the saved Writer model.</p>
+        </div>
+        <button type="submit" th:disabled="${settings.version == 0}"
+                class="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50">
+            Test connection
+        </button>
+    </form>
+</main>
+</body>
+</html>

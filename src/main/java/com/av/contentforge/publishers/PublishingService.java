@@ -6,100 +6,319 @@ import com.av.contentforge.spi.PublishRequest;
 import com.av.contentforge.spi.PublishResult;
 import com.av.contentforge.spi.PublisherAdapter;
 import com.av.contentforge.spi.RunState;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.RestClientException;
 
 @Service
 public class PublishingService {
+    private static final Logger log = LoggerFactory.getLogger(PublishingService.class);
+    private static final Duration PUBLISH_LEASE = Duration.ofMinutes(2);
+    private static final TypeReference<List<String>> PLATFORM_LIST_TYPE = new TypeReference<>() {};
+
     private final JdbcClient jdbc;
     private final ArtifactStore artifactStore;
     private final PipelineRunner pipelineRunner;
     private final List<PublisherAdapter> adapters;
+    private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
+    private final Executor publisherExecutor;
 
     public PublishingService(
             JdbcClient jdbc,
             ArtifactStore artifactStore,
             PipelineRunner pipelineRunner,
-            List<PublisherAdapter> adapters
+            List<PublisherAdapter> adapters,
+            ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager,
+            @Qualifier("publisherTaskExecutor") Executor publisherExecutor
     ) {
         this.jdbc = jdbc;
         this.artifactStore = artifactStore;
         this.pipelineRunner = pipelineRunner;
         this.adapters = adapters;
+        this.objectMapper = objectMapper;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.publisherExecutor = publisherExecutor;
     }
 
-    @Transactional
-    public void publishNow(UUID runId, String platform) {
+    public Map<String, PublishResult> publishSelectedTargets(UUID runId) {
+        PublishWork work = transactionTemplate.execute(status -> preparePublish(runId));
+        if (work == null) {
+            throw new IllegalStateException("Could not prepare publishing for run " + runId);
+        }
+
+        Map<String, CompletableFuture<PublishResult>> pending = new LinkedHashMap<>();
+        for (String platform : work.platforms()) {
+            pending.put(platform, CompletableFuture.supplyAsync(
+                    () -> publishTarget(runId, platform, work),
+                    publisherExecutor
+            ));
+        }
+        CompletableFuture.allOf(pending.values().toArray(CompletableFuture[]::new)).join();
+
+        Map<String, PublishResult> results = new LinkedHashMap<>();
+        pending.forEach((platform, future) -> {
+            PublishResult result = future.join();
+            if (result != null) {
+                results.put(platform, result);
+            }
+        });
+
+        transactionTemplate.executeWithoutResult(status -> finalizeRunState(runId));
+        return Map.copyOf(results);
+    }
+
+    private PublishResult publishTarget(UUID runId, String platform, PublishWork work) {
         PublisherAdapter adapter = adapters.stream()
-                .filter(a -> a.platform().equalsIgnoreCase(platform))
+                .filter(candidate -> candidate.platform().equalsIgnoreCase(platform))
                 .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("No PublisherAdapter for platform: " + platform));
+                .orElse(null);
+        String adapterPlatform = adapter == null ? platform : adapter.platform();
+        String idempotencyKey = work.idempotencyKey(adapterPlatform);
+        AttemptClaim claim = transactionTemplate.execute(status ->
+                claimAttempt(runId, adapterPlatform, idempotencyKey));
+        if (claim == null || !claim.claimed()) {
+            return claim != null && "PUBLISHED".equals(claim.status())
+                    ? new PublishResult(true, claim.externalId(), claim.externalUrl(), null)
+                    : null;
+        }
 
-        Map<String, Object> run = jdbc.sql("SELECT state, active_revision FROM workflow_runs WHERE id = :id FOR UPDATE")
+        PublishResult result;
+        if (adapter == null) {
+            result = new PublishResult(
+                    false, null, null, "No publishing adapter is installed for " + platform + ".");
+        } else {
+            try {
+                Map<String, Object> draft = work.draft();
+                Object rawPosts = draft.get("platformPosts");
+                String platformContent = rawPosts instanceof Map<?, ?> posts
+                        ? stringValue(posts.get(platform))
+                        : null;
+                if ((platformContent == null || platformContent.isBlank()) && "MOCK_BLOG".equals(platform)) {
+                    platformContent = stringValue(draft.get("bodyMarkdown"));
+                }
+                if (platformContent == null || platformContent.isBlank()) {
+                    throw new IllegalStateException("No generated draft is available for platform " + platform + ".");
+                }
+                result = adapter.publish(new PublishRequest(
+                        runId,
+                        adapter.platform(),
+                        idempotencyKey,
+                        stringValue(draft.get("title")),
+                        platformContent
+                ));
+            } catch (RestClientException | IllegalArgumentException | IllegalStateException ex) {
+                log.warn("publisher.publish.failed platform={} runId={} error={}",
+                        platform, runId, ex.getClass().getSimpleName());
+                result = new PublishResult(false, null, null, safeErrorMessage(ex));
+            }
+        }
+
+        recordResult(runId, adapterPlatform, idempotencyKey, result);
+        return result;
+    }
+
+    private PublishWork preparePublish(UUID runId) {
+        Map<String, Object> run = jdbc.sql("""
+                SELECT state, active_revision, target_platforms::text AS target_platforms
+                FROM workflow_runs
+                WHERE id = :id
+                FOR UPDATE
+                """)
                 .param("id", runId)
-                .query()
-                .singleRow();
+                .query((rs, rowNum) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("state", rs.getString("state"));
+                    row.put("active_revision", rs.getInt("active_revision"));
+                    row.put("target_platforms", rs.getString("target_platforms"));
+                    return row;
+                })
+                .optional()
+                .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
 
-        RunState state = RunState.valueOf((String) run.get("state"));
-        int revision = ((Number) run.get("active_revision")).intValue();
-
-        if (state != RunState.APPROVED && state != RunState.SCHEDULED && state != RunState.PARTIAL_FAILURE) {
+        RunState state = RunState.fromPersisted((String) run.get("state"));
+        if (state != RunState.APPROVED
+                && state != RunState.SCHEDULED
+                && state != RunState.PARTIAL_FAILURE
+                && state != RunState.FAILED_PUBLISH
+                && state != RunState.PUBLISHING) {
             throw new IllegalStateException("Run not publishable in state: " + state);
         }
 
-        pipelineRunner.transitionState(runId, RunState.PUBLISHING);
+        List<String> platforms = readPlatforms((String) run.get("target_platforms"));
+        if (platforms.isEmpty()) {
+            throw new IllegalStateException("Run has no selected publishing destinations: " + runId);
+        }
+        if (state != RunState.PUBLISHING) {
+            pipelineRunner.transitionState(runId, RunState.PUBLISHING);
+        }
 
-        String idempotencyKey = runId + ":" + adapter.platform();
+        int revision = ((Number) run.get("active_revision")).intValue();
+        Map<String, Object> prior = artifactStore.loadPriorArtifacts(runId, revision);
+        Object rawDraft = prior.get("WriterAgent");
+        if (!(rawDraft instanceof Map<?, ?> rawMap)) {
+            throw new IllegalStateException("WriterAgent draft is missing for run " + runId + ".");
+        }
+        Map<String, Object> draft = new LinkedHashMap<>();
+        rawMap.forEach((key, value) -> {
+            if (key instanceof String stringKey) {
+                draft.put(stringKey, value);
+            }
+        });
+        return new PublishWork(runId, List.copyOf(platforms), draft);
+    }
+
+    private AttemptClaim claimAttempt(UUID runId, String platform, String idempotencyKey) {
         jdbc.sql("""
-            INSERT INTO publish_attempts (run_id, platform, idempotency_key, status, attempt_count)
-            VALUES (:runId, :platform, :key, 'LEASED', 1)
-            ON CONFLICT (idempotency_key) DO UPDATE
-                SET status = 'LEASED', attempt_count = publish_attempts.attempt_count + 1, updated_at = now()
-                WHERE publish_attempts.status <> 'PUBLISHED'
-            """)
+                INSERT INTO publish_attempts (run_id, platform, idempotency_key, status, attempt_count)
+                VALUES (:runId, :platform, :key, 'PENDING', 0)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """)
                 .param("runId", runId)
-                .param("platform", adapter.platform())
+                .param("platform", platform)
                 .param("key", idempotencyKey)
                 .update();
 
-        Map<String, Object> prior = artifactStore.loadPriorArtifacts(runId, revision);
-        @SuppressWarnings("unchecked")
-        Map<String, Object> draft = (Map<String, Object>) prior.getOrDefault("WriterAgent", Map.of());
+        Map<String, Object> attempt = jdbc.sql("""
+                SELECT status, external_id, external_url, (lease_expires_at > now()) AS lease_active
+                FROM publish_attempts
+                WHERE idempotency_key = :key
+                FOR UPDATE
+                """)
+                .param("key", idempotencyKey)
+                .query()
+                .singleRow();
+        String currentStatus = (String) attempt.get("status");
+        if ("PUBLISHED".equals(currentStatus)) {
+            return new AttemptClaim(false, currentStatus,
+                    stringValue(attempt.get("external_id")),
+                    stringValue(attempt.get("external_url")));
+        }
+        if ("LEASED".equals(currentStatus) && Boolean.TRUE.equals(attempt.get("lease_active"))) {
+            return new AttemptClaim(false, currentStatus, null, null);
+        }
 
-        PublishResult res = adapter.publish(new PublishRequest(
-                runId,
-                adapter.platform(),
-                idempotencyKey,
-                String.valueOf(draft.getOrDefault("title", "Untitled")),
-                String.valueOf(draft.getOrDefault("bodyMarkdown", "")),
-                String.valueOf(draft.getOrDefault("socialCopy", ""))
-        ));
-
-        if (res.success()) {
-            jdbc.sql("""
+        jdbc.sql("""
                 UPDATE publish_attempts
-                SET status = 'PUBLISHED', external_id = :extId, external_url = :extUrl, updated_at = now()
+                SET status = 'LEASED',
+                    attempt_count = attempt_count + 1,
+                    lease_expires_at = now() + (:leaseSeconds * INTERVAL '1 second'),
+                    updated_at = now(),
+                    last_error = NULL
                 WHERE idempotency_key = :key
                 """)
-                    .param("extId", res.externalId())
-                    .param("extUrl", res.externalUrl())
+                .param("leaseSeconds", PUBLISH_LEASE.toSeconds())
+                .param("key", idempotencyKey)
+                .update();
+        return new AttemptClaim(true, "LEASED", null, null);
+    }
+
+    private void recordResult(
+            UUID runId,
+            String platform,
+            String idempotencyKey,
+            PublishResult result
+    ) {
+        transactionTemplate.executeWithoutResult(status -> {
+            String finalStatus = result.success() ? "PUBLISHED" : "FAILED";
+            int updated = jdbc.sql("""
+                    UPDATE publish_attempts
+                    SET status = :status,
+                        external_id = :externalId,
+                        external_url = :externalUrl,
+                        last_error = :error,
+                        lease_expires_at = NULL,
+                        updated_at = now()
+                    WHERE idempotency_key = :key AND status = 'LEASED'
+                    """)
+                    .param("status", finalStatus)
+                    .param("externalId", result.externalId())
+                    .param("externalUrl", result.externalUrl())
+                    .param("error", result.errorMessage())
                     .param("key", idempotencyKey)
                     .update();
-            pipelineRunner.transitionState(runId, RunState.PUBLISHED);
-        } else {
-            jdbc.sql("""
-                UPDATE publish_attempts
-                SET status = 'FAILED', last_error = :err, updated_at = now()
-                WHERE idempotency_key = :key
+            if (updated != 1) {
+                throw new IllegalStateException("Publishing lease was lost for " + platform + " on run " + runId);
+            }
+            log.info("publisher.publish.completed platform={} runId={} success={} externalId={}",
+                    platform, runId, result.success(), result.externalId());
+        });
+    }
+
+    private void finalizeRunState(UUID runId) {
+        List<String> statuses = jdbc.sql("""
+                SELECT status
+                FROM publish_attempts
+                WHERE run_id = :runId
                 """)
-                    .param("err", res.errorMessage())
-                    .param("key", idempotencyKey)
-                    .update();
-            pipelineRunner.transitionState(runId, RunState.FAILED_PUBLISH);
+                .param("runId", runId)
+                .query(String.class)
+                .list();
+        if (statuses.isEmpty() || statuses.stream().anyMatch("LEASED"::equals)
+                || statuses.stream().anyMatch("PENDING"::equals)) {
+            return;
+        }
+
+        boolean anyPublished = statuses.stream().anyMatch("PUBLISHED"::equals);
+        boolean allPublished = statuses.stream().allMatch("PUBLISHED"::equals);
+        RunState nextState = allPublished
+                ? RunState.PUBLISHED
+                : anyPublished ? RunState.PARTIAL_FAILURE : RunState.FAILED_PUBLISH;
+        pipelineRunner.transitionState(runId, nextState);
+    }
+
+    private List<String> readPlatforms(String rawPlatforms) {
+        if (rawPlatforms == null || rawPlatforms.isBlank()) {
+            return List.of("MOCK_BLOG");
+        }
+        try {
+            List<String> platforms = objectMapper.readValue(rawPlatforms, PLATFORM_LIST_TYPE);
+            return platforms.stream()
+                    .filter(platform -> platform != null && !platform.isBlank())
+                    .distinct()
+                    .toList();
+        } catch (java.io.IOException ex) {
+            throw new IllegalStateException("Could not read selected publishing destinations.", ex);
         }
     }
+
+    private static String safeErrorMessage(RuntimeException exception) {
+        String message = exception.getMessage();
+        if (message == null || message.isBlank()) {
+            return "Publishing failed: " + exception.getClass().getSimpleName();
+        }
+        return message.length() <= 500 ? message : message.substring(0, 500);
+    }
+
+    private static String stringValue(Object value) {
+        return value == null ? null : String.valueOf(value);
+    }
+
+    private record PublishWork(UUID runId, List<String> platforms, Map<String, Object> draft) {
+        String idempotencyKey(String platform) {
+            return runId + ":" + platform;
+        }
+    }
+
+    private record AttemptClaim(
+            boolean claimed,
+            String status,
+            String externalId,
+            String externalUrl
+    ) {}
 }

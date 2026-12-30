@@ -276,7 +276,7 @@ public class PipelineRunner {
                 .param("id", runId)
                 .query(String.class)
                 .single();
-        RunState current = RunState.valueOf(currentRaw);
+        RunState current = RunState.fromPersisted(currentRaw);
 
         if (current == nextState) {
             return;

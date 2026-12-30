@@ -1,5 +1,7 @@
 package com.av.contentforge.ai;
 
+import com.av.contentforge.config.LlmRuntimeConfiguration;
+import com.av.contentforge.config.LlmSettingsService;
 import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
@@ -23,9 +25,17 @@ public class StructuredLlmGateway {
     private static final ThreadLocal<StepContext> STEP_CONTEXT = new ThreadLocal<>();
 
     private final LlmTelemetrySink telemetrySink;
+    private final LlmSettingsService settingsService;
+    private final LlmRuntimeClientRegistry runtimeClientRegistry;
 
-    public StructuredLlmGateway(LlmTelemetrySink telemetrySink) {
+    public StructuredLlmGateway(
+            LlmTelemetrySink telemetrySink,
+            LlmSettingsService settingsService,
+            LlmRuntimeClientRegistry runtimeClientRegistry
+    ) {
         this.telemetrySink = telemetrySink;
+        this.settingsService = settingsService;
+        this.runtimeClientRegistry = runtimeClientRegistry;
     }
 
     public record LlmResult<T>(
@@ -84,11 +94,41 @@ public class StructuredLlmGateway {
     }
 
     public <T> LlmResult<T> callStructured(
+            long configurationVersion,
+            LlmRole role,
+            String systemPrompt,
+            String userPrompt,
+            Class<T> responseType
+    ) {
+        LlmRuntimeConfiguration runtimeConfiguration = settingsService.runtimeConfiguration(configurationVersion);
+        String modelName = runtimeClientRegistry.modelFor(runtimeConfiguration.configuration(), role);
+        return callStructured(
+                runtimeClientRegistry.clientFor(runtimeConfiguration, role),
+                systemPrompt,
+                userPrompt,
+                modelName,
+                responseType,
+                0
+        );
+    }
+
+    public <T> LlmResult<T> callStructured(
             ChatClient client,
             String systemPrompt,
             String userPrompt,
             String modelName,
             Class<T> responseType
+    ) {
+        return callStructured(client, systemPrompt, userPrompt, modelName, responseType, MAX_TRANSIENT_RETRIES);
+    }
+
+    private <T> LlmResult<T> callStructured(
+            ChatClient client,
+            String systemPrompt,
+            String userPrompt,
+            String modelName,
+            Class<T> responseType,
+            int maxTransientRetries
     ) {
         StepContext ctx = STEP_CONTEXT.get();
         String corrId = ctx != null ? ctx.correlationId() : "none";
@@ -105,7 +145,7 @@ public class StructuredLlmGateway {
                     modelName,
                     responseType.getSimpleName(),
                     attempt,
-                    MAX_TRANSIENT_RETRIES + 1,
+                    maxTransientRetries + 1,
                     systemPrompt.length(),
                     userPrompt.length());
 
@@ -163,7 +203,7 @@ public class StructuredLlmGateway {
 
             } catch (Exception ex) {
                 Duration elapsed = Duration.between(start, Instant.now());
-                boolean retryable = attempt <= MAX_TRANSIENT_RETRIES && isTransientReadReset(ex);
+                boolean retryable = attempt <= maxTransientRetries && isTransientReadReset(ex);
 
                 log.warn("[LLM] failed corrId={} runId={} rev={} step={} model={} attempt={} elapsedMs={} retryable={} error={}: {}",
                         corrId,

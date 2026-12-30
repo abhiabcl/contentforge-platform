@@ -11,7 +11,11 @@
 <header class="bg-white border-b border-slate-200 px-4 py-3">
     <div class="max-w-5xl mx-auto flex items-center justify-between">
         <h1 class="text-base font-semibold">ContentForge Studio</h1>
-        <span class="text-xs text-slate-500">HITL Pipeline</span>
+        <div class="flex items-center gap-4">
+            <a href="/ui/llm" class="text-xs font-medium text-blue-700 hover:text-blue-900">LLM settings</a>
+            <a href="/ui/publishers" class="text-xs font-medium text-blue-700 hover:text-blue-900">Publisher settings</a>
+            <span class="text-xs text-slate-500">HITL Pipeline</span>
+        </div>
     </div>
 </header>
 
@@ -40,32 +44,68 @@
                 Start Run
             </button>
         </div>
+        <fieldset class="space-y-2">
+            <legend class="text-xs font-semibold text-slate-600">Create content for</legend>
+            <div class="flex flex-wrap gap-2">
+                <label th:each="publisher : ${publishers}"
+                       class="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700">
+                    <input type="checkbox"
+                           name="targetPlatforms"
+                           th:value="${publisher.platform}"
+                           th:checked="${publisher.platform == 'MOCK_BLOG'}"
+                           class="rounded border-slate-300 text-blue-600 focus:ring-blue-500">
+                    <span th:text="${publisher.displayName}">Publisher</span>
+                    <span class="text-slate-400"
+                          th:text="${publisher.maxCharacters == 0 ? 'no character cap' : publisher.maxCharacters + ' chars'}">Limit</span>
+                </label>
+            </div>
+            <p class="text-[11px] text-slate-500">
+                Select one or more enabled destinations. Only destinations with an installed publisher adapter can publish externally.
+            </p>
+        </fieldset>
         <div id="start-feedback" class="hidden rounded-lg border px-3 py-2 text-xs" role="status" aria-live="polite"></div>
     </form>
 
     <section class="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
         <div class="px-4 py-3 border-b border-slate-200 text-sm font-semibold">Recent Runs</div>
+        <div th:if="${deleteSuccess != null}"
+             class="mx-4 mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800"
+             role="status" th:text="${deleteSuccess}">Run deleted.</div>
+        <div th:if="${deleteError != null}"
+             class="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+             role="alert" th:text="${deleteError}">Run could not be deleted.</div>
         <div th:if="${#lists.isEmpty(runs)}" class="px-4 py-8 text-center text-sm text-slate-500">
             No workflow runs yet. Start one above to open the workbench.
         </div>
         <div th:if="${!#lists.isEmpty(runs)}" class="divide-y divide-slate-100">
-            <a th:each="r : ${runs}"
-               th:href="@{/ui/runs/{id}(id=${r.runId})}"
-               class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50">
-                <div class="min-w-0">
-                    <div class="text-sm font-medium truncate" th:text="${r.topicDescription}">Topic</div>
-                    <div class="text-xs font-mono text-slate-400 truncate" th:text="${r.runId}">uuid</div>
-                </div>
-                <div class="flex items-center gap-2 shrink-0 text-xs">
-                    <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700" th:text="'Rev ' + ${r.activeRevision}">Rev 1</span>
-                    <span class="px-2.5 py-0.5 rounded-full font-semibold"
-                          th:classappend="${r.state == 'PUBLISHED' ? 'bg-emerald-100 text-emerald-700' :
-                                          (r.state == 'PENDING_APPROVAL' ? 'bg-amber-100 text-amber-800' :
-                                          (r.state == 'RUNNING' or r.state == 'CREATED' ? 'bg-blue-100 text-blue-700' :
-                                          (r.state.startsWith('FAILED') or r.state == 'REJECTED' ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-700')))}"
-                          th:text="${r.state}">STATE</span>
-                </div>
-            </a>
+            <div th:each="r : ${runs}"
+                 class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50">
+                <a th:href="@{/ui/runs/{id}(id=${r.runId})}"
+                   class="flex min-w-0 flex-1 items-center justify-between gap-4">
+                    <div class="min-w-0">
+                        <div class="text-sm font-medium truncate" th:text="${r.topicDescription}">Topic</div>
+                        <div class="text-xs font-mono text-slate-400 truncate" th:text="${r.runId}">uuid</div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0 text-xs">
+                        <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700" th:text="'Rev ' + ${r.activeRevision}">Rev 1</span>
+                        <span class="px-2.5 py-0.5 rounded-full font-semibold"
+                              th:classappend="${r.state == 'PUBLISHED' ? 'bg-emerald-100 text-emerald-700' :
+                                              (r.state == 'PENDING_APPROVAL' ? 'bg-amber-100 text-amber-800' :
+                                              (r.state == 'RUNNING' or r.state == 'CREATED' ? 'bg-blue-100 text-blue-700' :
+                                              (r.state.startsWith('FAILED') or r.state == 'REJECTED' ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-700')))}"
+                              th:text="${r.state}">STATE</span>
+                    </div>
+                </a>
+                <form method="post"
+                      th:action="@{/ui/runs/{runId}/delete(runId=${r.runId})}"
+                      onsubmit="return confirm('Delete this run and all locally stored history? Published external content will remain.');">
+                    <button type="submit"
+                            th:attr="aria-label=|Delete run for ${r.topicDescription}|"
+                            class="shrink-0 rounded-md border border-rose-200 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50">
+                        Delete
+                    </button>
+                </form>
+            </div>
         </div>
     </section>
 </main>
