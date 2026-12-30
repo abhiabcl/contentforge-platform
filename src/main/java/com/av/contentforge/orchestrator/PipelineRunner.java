@@ -22,7 +22,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class PipelineRunner {
@@ -36,6 +38,7 @@ public class PipelineRunner {
     private final ObjectMapper mapper;
     private final ExecutionTelemetryService telemetryService;
     private final LlmTelemetrySink telemetrySink;
+    private final TransactionTemplate transactionTemplate;
 
     public PipelineRunner(
             AgentRegistry registry,
@@ -43,7 +46,8 @@ public class PipelineRunner {
             JdbcClient jdbc,
             ObjectMapper mapper,
             ExecutionTelemetryService telemetryService,
-            LlmTelemetrySink telemetrySink
+            LlmTelemetrySink telemetrySink,
+            PlatformTransactionManager transactionManager
     ) {
         this.registry = registry;
         this.artifactStore = artifactStore;
@@ -51,6 +55,7 @@ public class PipelineRunner {
         this.mapper = mapper;
         this.telemetryService = telemetryService;
         this.telemetrySink = telemetrySink;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
     @Transactional
@@ -69,6 +74,7 @@ public class PipelineRunner {
         log.info("[STEP] start corrId={} runId={} rev={} step={}", corrId, runId, revision, stepName);
 
         try {
+            telemetryService.recordStarted(runId, revision, DEFAULT_ATTEMPT, stepName, null);
             O output;
             try (var ignored = StructuredLlmGateway.withStepContext(runId, revision, stepName)) {
                 corrId = StructuredLlmGateway.currentStepContext()
@@ -222,7 +228,21 @@ public class PipelineRunner {
             AgentStep<Object, Object> step = (AgentStep<Object, Object>) registry.find(stepName)
                     .orElseThrow(() -> new IllegalStateException("Unknown agent step: " + stepName));
             try {
-                runSingleStep(runId, revision, stepName, step, inputPayload, ctx);
+                Map<String, Object> priorArtifacts = new LinkedHashMap<>();
+                if (ctx.priorArtifacts() != null) {
+                    priorArtifacts.putAll(ctx.priorArtifacts());
+                }
+                priorArtifacts.putAll(artifactStore.loadPriorArtifacts(runId, revision));
+                WorkflowContext stepContext = new WorkflowContext(
+                        ctx.runId(),
+                        ctx.tenantId(),
+                        ctx.brandProfileId(),
+                        ctx.brandProfileVersion(),
+                        revision,
+                        inputPayload,
+                        priorArtifacts
+                );
+                runStepInTransaction(runId, revision, stepName, step, inputPayload, stepContext);
             } catch (PipelineStepException ex) {
                 throw unwrap(ex);
             }
@@ -255,7 +275,6 @@ public class PipelineRunner {
                 .update();
     }
 
-    @Transactional
     public void runSequence(
             UUID runId,
             String tenantId,
@@ -266,7 +285,7 @@ public class PipelineRunner {
             List<String> stepNames
     ) {
         log.info("Starting run {} steps={}", runId, stepNames);
-        transitionState(runId, RunState.RUNNING);
+        transitionStateInTransaction(runId, RunState.RUNNING);
 
         try {
             int priorRevision = Math.max(1, revision - 1);
@@ -285,10 +304,10 @@ public class PipelineRunner {
                         runId, tenantId, brandProfileId, brandProfileVersion, revision, inputPayload, prior
                 );
 
-                runSingleStep(runId, revision, stepName, step, inputPayload, ctx);
+                runStepInTransaction(runId, revision, stepName, step, inputPayload, ctx);
             }
             log.info("Completed run {} steps={}", runId, stepNames);
-            transitionState(runId, RunState.PENDING_APPROVAL);
+            transitionStateInTransaction(runId, RunState.PENDING_APPROVAL);
         } catch (PipelineStepException ex) {
             throw unwrap(ex);
         } catch (RuntimeException ex) {
@@ -298,6 +317,22 @@ public class PipelineRunner {
             recordFailureSafe(runId, revision, DEFAULT_ATTEMPT, "PIPELINE", DEFAULT_MODEL, 0L, ex);
             throw new IllegalStateException("Pipeline execution failed for run " + runId, ex);
         }
+    }
+
+    private void runStepInTransaction(
+            UUID runId,
+            int revision,
+            String stepName,
+            AgentStep<Object, Object> step,
+            Map<String, Object> inputPayload,
+            WorkflowContext ctx
+    ) {
+        transactionTemplate.executeWithoutResult(status ->
+                runSingleStep(runId, revision, stepName, step, inputPayload, ctx));
+    }
+
+    private void transitionStateInTransaction(UUID runId, RunState state) {
+        transactionTemplate.executeWithoutResult(status -> transitionState(runId, state));
     }
 
     private void recordFailureSafe(

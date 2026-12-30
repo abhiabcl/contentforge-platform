@@ -1,5 +1,6 @@
 package com.av.contentforge.ui;
 
+import com.av.contentforge.config.AiProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Timestamp;
@@ -22,10 +23,12 @@ public class UiRunQueryService {
 
     private final JdbcClient jdbcClient;
     private final ObjectMapper objectMapper;
+    private final int maxRevisions;
 
-    public UiRunQueryService(JdbcClient jdbcClient, ObjectMapper objectMapper) {
+    public UiRunQueryService(JdbcClient jdbcClient, ObjectMapper objectMapper, AiProperties aiProperties) {
         this.jdbcClient = jdbcClient;
         this.objectMapper = objectMapper;
+        this.maxRevisions = aiProperties.budgets().maxRevisions();
     }
 
     public record RunSummaryView(
@@ -77,6 +80,8 @@ public class UiRunQueryService {
             String contentType,
             String state,
             int activeRevision,
+            int maxRevisions,
+            boolean revisionLimitReached,
             List<ThreadMessageView> messages
     ) {}
 
@@ -133,11 +138,11 @@ public class UiRunQueryService {
 
         var executions = jdbcClient.sql("""
                 SELECT DISTINCT ON (step_name)
-                       step_name, status, model_name, revision, latency_ms, error_code
+                       step_name, status, model_name, revision::integer AS revision, latency_ms, error_code
                 FROM agent_executions
                 WHERE run_id = :runId
-                  AND revision <= :rev
-                ORDER BY step_name, revision DESC, created_at DESC NULLS LAST
+                  AND revision::integer <= :rev
+                ORDER BY step_name, revision::integer DESC, created_at DESC NULLS LAST
                 """)
                 .param("runId", runId)
                 .param("rev", activeRevision)
@@ -145,7 +150,7 @@ public class UiRunQueryService {
                         rs.getString("step_name"),
                         safeTrim(rs.getString("status")),
                         rs.getString("model_name"),
-                        (Integer) rs.getObject("revision"),
+                        rs.getInt("revision"),
                         (Long) rs.getObject("latency_ms"),
                         null,
                         rs.getString("error_code")
@@ -367,6 +372,8 @@ public class UiRunQueryService {
                 contentType,
                 state,
                 activeRevision,
+                maxRevisions,
+                maxRevisions > 0 && activeRevision >= maxRevisions,
                 messages
         ));
     }

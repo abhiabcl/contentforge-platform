@@ -8,6 +8,8 @@ import com.av.contentforge.spi.WorkflowContext;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -15,6 +17,8 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class ResearchAgent implements AgentStep<ResearchInput, ResearchOutput> {
+
+    private static final Logger log = LoggerFactory.getLogger(ResearchAgent.class);
 
     private static final String SYSTEM_PROMPT = """
             You are ResearchAgent. Given a topic description, produce concise, accurate
@@ -76,6 +80,14 @@ public class ResearchAgent implements AgentStep<ResearchInput, ResearchOutput> {
                 ? input.topicDescription().trim()
                 : "Distributed workflows";
 
+        log.info("[AGENT] start name={} runId={} revision={} provider={} model={} topicChars={}",
+                agentName(),
+                context != null ? context.runId() : null,
+                context != null ? context.activeRevision() : null,
+                aiProps != null ? aiProps.provider() : null,
+                aiProps != null ? aiProps.models().research() : null,
+                topic.length());
+
         if (isLiveProvider() && researchChatClient != null) {
             String modelName = aiProps.models().research();
             String userPrompt = "Research topic: " + topic
@@ -83,22 +95,36 @@ public class ResearchAgent implements AgentStep<ResearchInput, ResearchOutput> {
 
             StructuredLlmGateway.LlmResult<ResearchOutput> result = gateway.callStructured(
                     researchChatClient,
-                    modelName,
                     SYSTEM_PROMPT,
                     userPrompt,
+                    modelName,
                     ResearchOutput.class
             );
 
             if (context != null) {
                 telemetrySink.record(context.runId(), context.activeRevision(), agentName(), result);
             }
-            return result.value();
+            ResearchOutput output = result.value();
+            log.info("[AGENT] completed name={} runId={} revision={} resultTopicChars={} sources={}",
+                    agentName(),
+                    context != null ? context.runId() : null,
+                    context != null ? context.activeRevision() : null,
+                    output.topic() != null ? output.topic().length() : 0,
+                    output.sources() != null ? output.sources().size() : 0);
+            return output;
         }
 
         List<SourceItem> sources = List.of(
                 new SourceItem(1, "https://example.local/sources/1", "Key facts for " + topic)
         );
-        return new ResearchOutput(topic, sources);
+        ResearchOutput output = new ResearchOutput(topic, sources);
+        log.info("[AGENT] fallback name={} runId={} revision={} sources={} reason={}",
+                agentName(),
+                context != null ? context.runId() : null,
+                context != null ? context.activeRevision() : null,
+                sources.size(),
+                researchChatClient == null ? "chat_client_unavailable" : "non_live_provider");
+        return output;
     }
 
     private boolean isLiveProvider() {

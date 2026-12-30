@@ -1,6 +1,7 @@
 package com.av.contentforge.web;
 
 import com.av.contentforge.config.AiProperties;
+import com.av.contentforge.orchestrator.ArtifactStore;
 import com.av.contentforge.orchestrator.PipelineRunner;
 import com.av.contentforge.orchestrator.RevisionService;
 import com.av.contentforge.publishers.PublishingService;
@@ -22,6 +23,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -43,34 +49,41 @@ import org.springframework.web.servlet.HandlerMapping;
 @RestController
 @RequestMapping("/api/runs")
 public class WorkflowController {
+    private static final Logger log = LoggerFactory.getLogger(WorkflowController.class);
     private static final UUID DEFAULT_BRAND_ID = UUID.fromString("11111111-1111-1111-1111-111111111111");
     private static final List<String> DEFAULT_STEPS = List.of("ResearchAgent", "WriterAgent", "CriticAgent");
     private static final TypeReference<LinkedHashMap<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final JdbcClient jdbc;
+    private final ArtifactStore artifactStore;
     private final PipelineRunner pipelineRunner;
     private final PublishingService publishingService;
     private final ObjectMapper mapper;
     private final RevisionService revisionService;
     private final TransactionTemplate txTemplate;
     private final AiProperties aiProperties;
+    private final Executor workflowTaskExecutor;
 
     public WorkflowController(
             JdbcClient jdbc,
+            ArtifactStore artifactStore,
             PipelineRunner pipelineRunner,
             PublishingService publishingService,
             ObjectMapper mapper,
             RevisionService revisionService,
             PlatformTransactionManager transactionManager,
-            AiProperties aiProperties
+            AiProperties aiProperties,
+            @Qualifier("workflowTaskExecutor") Executor workflowTaskExecutor
     ) {
         this.jdbc = jdbc;
+        this.artifactStore = artifactStore;
         this.pipelineRunner = pipelineRunner;
         this.publishingService = publishingService;
         this.mapper = mapper;
         this.revisionService = revisionService;
         this.txTemplate = new TransactionTemplate(transactionManager);
         this.aiProperties = aiProperties;
+        this.workflowTaskExecutor = workflowTaskExecutor;
     }
 
     public record CreateRunRequest(String topicDescription, String contentType) {}
@@ -86,6 +99,13 @@ public class WorkflowController {
     private record IdempotencyRecord(String requestHash, int statusCode, Map<String, Object> responseBody) {}
 
     private record RunSnapshot(RunState state, int activeRevision) {}
+
+    private record RunMetadata(
+            String tenantId,
+            UUID brandProfileId,
+            int brandProfileVersion,
+            String topicDescription
+    ) {}
 
     private record RevisionClaim(
             UUID runId,
@@ -138,13 +158,30 @@ public class WorkflowController {
                 .param("input", inputJson)
                 .update();
 
-        pipelineRunner.runSequence(
-                runId, "default", DEFAULT_BRAND_ID, 1, 1,
-                Map.of("topicDescription", req.topicDescription()),
-                DEFAULT_STEPS
-        );
+        pipelineRunner.transitionState(runId, RunState.RUNNING);
+        try {
+            workflowTaskExecutor.execute(() -> {
+                try {
+                    pipelineRunner.runSequence(
+                            runId, "default", DEFAULT_BRAND_ID, 1, 1,
+                            Map.of("topicDescription", req.topicDescription()),
+                            DEFAULT_STEPS
+                    );
+                } catch (RuntimeException ex) {
+                    log.error("Background workflow failed for runId={}", runId, ex);
+                    try {
+                        pipelineRunner.transitionState(runId, RunState.FAILED_TERMINAL);
+                    } catch (RuntimeException stateEx) {
+                        log.error("Could not mark failed workflow runId={} as terminal", runId, stateEx);
+                    }
+                }
+            });
+        } catch (TaskRejectedException ex) {
+            pipelineRunner.transitionState(runId, RunState.FAILED_TERMINAL);
+            throw ex;
+        }
 
-        return Map.of("runId", runId, "state", RunState.PENDING_APPROVAL);
+        return Map.of("runId", runId, "state", RunState.RUNNING);
     }
 
     @GetMapping("/{runId}")
@@ -294,6 +331,7 @@ public class WorkflowController {
                     claim.inputs(),
                     claim.context()
             );
+            pipelineRunner.transitionState(runId, RunState.PENDING_APPROVAL);
             nextState = loadRunSnapshot(runId).state();
         } catch (RuntimeException pipelineEx) {
             txTemplate.executeWithoutResult(status ->
@@ -375,38 +413,50 @@ public class WorkflowController {
         recordApprovalEvent(runId, snapshot.activeRevision(), "REQUEST_CHANGES", decisionRequest);
 
         var runMeta = jdbc.sql("""
-                SELECT tenant_id, brand_profile_id
+                SELECT tenant_id, brand_profile_id, brand_profile_version,
+                       input_payload->>'topicDescription' AS topic_description
                 FROM workflow_runs
                 WHERE id = :id
                 """)
                 .param("id", runId)
-                .query((rs, rowNum) -> Map.entry(
+                .query((rs, rowNum) -> new RunMetadata(
                         rs.getString("tenant_id"),
-                        UUID.fromString(rs.getString("brand_profile_id"))
+                        rs.getObject("brand_profile_id", UUID.class),
+                        rs.getInt("brand_profile_version"),
+                        rs.getString("topic_description")
                 ))
-                .optional();
-
-        String tenantId = runMeta.map(Map.Entry::getKey).orElse("default");
-        UUID brandProfileId = runMeta.map(Map.Entry::getValue).orElse(DEFAULT_BRAND_ID);
-
-        String topicDescription = "Revision " + nextRevision;
-        if (notes != null && !notes.isBlank()) {
-            topicDescription = topicDescription + " — Reviewer feedback (" + actorId + "): " + notes;
-        }
+                .optional()
+                .orElseThrow(() -> new IllegalStateException("Run metadata not found for " + runId));
 
         Map<String, Object> inputs = new LinkedHashMap<>();
-        inputs.put("topicDescription", topicDescription);
+        String topicDescription = runMeta.topicDescription();
+        inputs.put("topicDescription",
+                topicDescription == null || topicDescription.isBlank() ? "Untitled Topic" : topicDescription);
+        inputs.put("revision", nextRevision);
+        inputs.put("previousRevision", snapshot.activeRevision());
+        inputs.put("reviewerNotes", notes == null ? "" : notes);
+        inputs.put("revisionNotes", notes == null ? "" : notes);
+        inputs.put("requestedBy", actorId);
+
+        Map<String, Object> priorArtifacts = artifactStore.loadPriorArtifacts(runId, snapshot.activeRevision());
+        inputs.put("previousCriticFeedback", priorArtifacts.getOrDefault("CriticAgent", Map.of()));
 
         WorkflowContext context = new WorkflowContext(
-                runId, tenantId, brandProfileId, nextRevision, 1, inputs, Map.of()
+                runId,
+                runMeta.tenantId(),
+                runMeta.brandProfileId(),
+                runMeta.brandProfileVersion(),
+                nextRevision,
+                inputs,
+                priorArtifacts
         );
 
         return new RevisionClaim(
                 runId,
                 snapshot.activeRevision(),
                 nextRevision,
-                tenantId,
-                brandProfileId,
+                runMeta.tenantId(),
+                runMeta.brandProfileId(),
                 inputs,
                 context
         );

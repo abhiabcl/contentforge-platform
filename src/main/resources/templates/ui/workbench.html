@@ -62,9 +62,16 @@
             th:classappend="${thread.state != 'PENDING_APPROVAL'} ? 'hidden' : ''"
             class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
         <div id="decision-feedback" class="min-h-[1rem]" aria-live="polite"></div>
+        <div id="revision-limit-message"
+             th:classappend="${!thread.revisionLimitReached} ? 'hidden' : ''"
+             class="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900"
+             role="status"
+             th:text="'Revision limit reached at revision ' + ${thread.activeRevision} + ' of ' + ${thread.maxRevisions} + '. Approve or reject this draft.'">
+            Revision limit reached. Approve or reject this draft.
+        </div>
 
         <form id="decision-form"
-              th:attr="data-run-id=${thread.runId}"
+              th:attr="data-run-id=${thread.runId},data-max-revisions=${thread.maxRevisions}"
               th:action="@{/ui/runs/{id}/decisions(id=${thread.runId})}"
               method="post"
               th:hx-post="@{/ui/runs/{id}/decisions(id=${thread.runId})}"
@@ -99,7 +106,8 @@
                     Reject
                 </button>
                 <button type="submit" name="action" value="REQUEST_CHANGES"
-                        class="px-3.5 py-2 text-sm font-medium rounded-lg border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-50">
+                        th:disabled="${thread.revisionLimitReached}"
+                        class="px-3.5 py-2 text-sm font-medium rounded-lg border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed">
                     Request Changes
                 </button>
                 <button type="submit" name="action" value="APPROVE"
@@ -119,7 +127,10 @@
             CREATED: ['bg-blue-100', 'text-blue-700'],
             PENDING_APPROVAL: ['bg-amber-100', 'text-amber-800'],
             PUBLISHED: ['bg-emerald-100', 'text-emerald-700'],
-            REJECTED: ['bg-rose-100', 'text-rose-700']
+            REJECTED: ['bg-rose-100', 'text-rose-700'],
+            FAILED: ['bg-rose-100', 'text-rose-700'],
+            FAILED_TERMINAL: ['bg-rose-100', 'text-rose-700'],
+            FAILED_RETRYABLE: ['bg-rose-100', 'text-rose-700']
         };
         const allBadgeClasses = [
             'bg-blue-100', 'text-blue-700',
@@ -128,7 +139,8 @@
             'bg-rose-100', 'text-rose-700',
             'bg-slate-200', 'text-slate-700'
         ];
-        let reenableTimer = null;
+        let submissionPending = false;
+        let lastObservedState = document.getElementById('header-state-badge')?.textContent?.trim();
         let currentIdempotencyKey = newIdempotencyKey();
 
         function newIdempotencyKey() {
@@ -161,19 +173,73 @@
         function setButtonsDisabled(disabled) {
             const form = document.getElementById('decision-form');
             if (!form) return;
+            const activeRevision = Number(form.querySelector('input[name="expectedRevision"]')?.value);
+            const maxRevisions = Number(form.dataset.maxRevisions);
+            const revisionLimitReached = maxRevisions > 0 && activeRevision >= maxRevisions;
             form.querySelectorAll('button[type="submit"]').forEach((btn) => {
-                btn.disabled = disabled;
+                btn.disabled = disabled || (btn.value === 'REQUEST_CHANGES' && revisionLimitReached);
             });
-            if (reenableTimer) {
-                clearTimeout(reenableTimer);
-                reenableTimer = null;
+            form.querySelectorAll('textarea, select').forEach((field) => {
+                field.disabled = disabled;
+            });
+            form.setAttribute('aria-busy', String(disabled));
+            const limitMessage = document.getElementById('revision-limit-message');
+            if (limitMessage) {
+                limitMessage.classList.toggle('hidden', !revisionLimitReached);
+                if (revisionLimitReached) {
+                    limitMessage.textContent = `Revision limit reached at revision ${activeRevision} of ${maxRevisions}. Approve or reject this draft.`;
+                }
             }
-            if (disabled) {
-                reenableTimer = setTimeout(() => {
-                    form.querySelectorAll('button[type="submit"]').forEach((btn) => {
-                        btn.disabled = false;
+        }
+
+        function showDecisionProgress(action) {
+            const feedback = document.getElementById('decision-feedback');
+            if (!feedback) return;
+            const text = action === 'REQUEST_CHANGES'
+                ? 'Generating the requested revision…'
+                : action === 'APPROVE'
+                    ? 'Processing approval and publishing…'
+                    : 'Processing your review decision…';
+            feedback.innerHTML = `
+                <div class="rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-xs text-blue-800 flex items-center gap-2" role="status">
+                  <span class="h-3 w-3 animate-spin rounded-full border-2 border-blue-600 border-t-transparent"></span>
+                  <span>${text} You can leave this page; the run will continue in the background.</span>
+                </div>
+            `;
+        }
+
+        function handleStepRailUpdate(rail) {
+            if (!rail) return;
+            const state = rail.dataset.state;
+            const revision = rail.dataset.activeRevision;
+            const wasRunning = lastObservedState === 'RUNNING' || lastObservedState === 'CREATED';
+            const isRunning = state === 'RUNNING' || state === 'CREATED';
+            lastObservedState = state || lastObservedState;
+            if (state) applyStateBadge(state);
+            if (revision !== undefined) applyRevision(revision);
+
+            let refreshThread = wasRunning && !isRunning;
+            if (submissionPending && state && state !== 'RUNNING' && state !== 'CREATED') {
+                submissionPending = false;
+                setButtonsDisabled(false);
+                refreshThread = true;
+                const feedback = document.getElementById('decision-feedback');
+                if (feedback) {
+                    feedback.innerHTML = `
+                        <div class="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900" role="status">
+                          Processing complete. The latest run progress and content are ready.
+                        </div>
+                    `;
+                }
+            }
+            if (refreshThread) {
+                const form = document.getElementById('decision-form');
+                if (form?.dataset.runId) {
+                    htmx.ajax('GET', `/ui/runs/${form.dataset.runId}/fragments/thread`, {
+                        target: '#chat-thread',
+                        swap: 'outerHTML'
                     });
-                }, 15000);
+                }
             }
         }
 
@@ -189,6 +255,7 @@
             if (label) label.textContent = `expectedRevision=${revNum}`;
             const headerRev = document.getElementById('header-rev-badge');
             if (headerRev) headerRev.textContent = `Rev ${revNum}`;
+            setButtonsDisabled(submissionPending);
         }
 
         function applyStateBadge(state) {
@@ -297,7 +364,16 @@
             const form = document.getElementById('decision-form');
             const sourceForm = evt.detail.elt?.closest ? evt.detail.elt.closest('#decision-form') : null;
             if (form && sourceForm === form) {
+                if (submissionPending) {
+                    evt.preventDefault();
+                    return;
+                }
+                submissionPending = true;
                 setButtonsDisabled(true);
+                const notesInput = document.getElementById('revision-notes');
+                if (notesInput) notesInput.value = '';
+                sessionStorage.removeItem(storageKey);
+                showDecisionProgress(evt.detail.triggeringElt?.value);
             }
         });
 
@@ -316,11 +392,8 @@
         document.body.addEventListener('decisionRecorded', (evt) => {
             const detail = evt.detail || {};
             const form = document.getElementById('decision-form');
-            const notesInput = document.getElementById('revision-notes');
             const feedback = document.getElementById('decision-feedback');
 
-            if (notesInput) notesInput.value = '';
-            if (feedback) feedback.innerHTML = '';
             sessionStorage.removeItem(storageKey);
             currentIdempotencyKey = newIdempotencyKey();
 
@@ -331,10 +404,29 @@
                 applyStateBadge(detail.state);
             }
 
+            const stillRunning = detail.state === 'RUNNING' || detail.state === 'CREATED';
+            if (!stillRunning) {
+                submissionPending = false;
+                setButtonsDisabled(false);
+            }
+            if (feedback) {
+                if (stillRunning) {
+                    showDecisionProgress(detail.action);
+                } else {
+                    feedback.innerHTML = `
+                        <div class="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900" role="status">
+                          Decision recorded. The latest run progress and content are being refreshed.
+                        </div>
+                    `;
+                }
+            }
+
             const runId = form?.dataset.runId;
             if (runId) {
                 htmx.ajax('GET', `/ui/runs/${runId}/fragments/status`, { target: '#step-rail', swap: 'outerHTML' });
-                htmx.ajax('GET', `/ui/runs/${runId}/fragments/thread`, { target: '#chat-thread', swap: 'outerHTML' });
+                if (!stillRunning) {
+                    htmx.ajax('GET', `/ui/runs/${runId}/fragments/thread`, { target: '#chat-thread', swap: 'outerHTML' });
+                }
             }
         });
 
@@ -344,6 +436,7 @@
             const sourceForm = evt.detail.elt?.closest ? evt.detail.elt.closest('#decision-form') : null;
             if (!xhr || !form || sourceForm !== form) return;
 
+            submissionPending = false;
             setButtonsDisabled(false);
 
             if (xhr.status === 409) {
@@ -378,6 +471,7 @@
 
             const status = evt.detail.xhr?.status ?? 0;
             if (status < 200 || status >= 300) {
+                submissionPending = false;
                 setButtonsDisabled(false);
             }
         });
@@ -386,9 +480,7 @@
             if (evt.detail.target?.id === 'chat-thread') {
                 bindNotes();
             }
-            if (evt.detail.target?.id === 'step-rail') {
-                setButtonsDisabled(false);
-            }
+            if (evt.detail.target?.id === 'step-rail') handleStepRailUpdate(evt.detail.target);
         });
     })();
 </script>

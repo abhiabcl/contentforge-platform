@@ -85,14 +85,16 @@ public class StructuredLlmGateway {
         while (true) {
             attempt++;
             Instant start = Instant.now();
-            log.info("[LLM] start corrId={} runId={} rev={} step={} model={} attempt={}/{} promptChars={}",
+            log.info("[LLM] start corrId={} runId={} rev={} step={} model={} responseType={} attempt={}/{} systemPromptChars={} userPromptChars={}",
                     corrId,
                     ctx != null ? ctx.runId() : null,
                     ctx != null ? ctx.revision() : null,
                     ctx != null ? ctx.stepName() : null,
                     modelName,
+                    responseType.getSimpleName(),
                     attempt,
                     MAX_TRANSIENT_RETRIES + 1,
+                    systemPrompt.length(),
                     userPrompt.length());
 
             try {
@@ -123,13 +125,14 @@ public class StructuredLlmGateway {
                         ? usage.getCompletionTokens()
                         : 0;
 
-                log.info("[LLM] completed corrId={} genId={} runId={} rev={} step={} model={} attempt={} elapsedMs={} promptTokens={} completionTokens={}",
+                log.info("[LLM] completed corrId={} genId={} runId={} rev={} step={} model={} responseType={} attempt={} elapsedMs={} promptTokens={} completionTokens={}",
                         corrId,
                         genId,
                         ctx != null ? ctx.runId() : null,
                         ctx != null ? ctx.revision() : null,
                         ctx != null ? ctx.stepName() : null,
                         modelName,
+                        responseType.getSimpleName(),
                         attempt,
                         elapsed.toMillis(),
                         promptTokens,

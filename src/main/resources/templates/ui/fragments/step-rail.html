@@ -5,7 +5,9 @@
      id="step-rail"
      th:attr="hx-get=@{/ui/runs/{id}/fragments/status(id=${status.runId})},
               hx-trigger=${status.isRunning ? 'every 2s [document.visibilityState === ''visible'']' : 'none'},
-              hx-swap='outerHTML'"
+              hx-swap='outerHTML',
+              data-state=${status.state},
+              data-active-revision=${status.activeRevision}"
      class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-4">
 
     <!-- Header: State + Revision + Heartbeat -->
@@ -18,7 +20,7 @@
                   th:classappend="${status.isRunning ? 'bg-blue-100 text-blue-700 animate-pulse' :
                                   (status.state == 'PENDING_APPROVAL' ? 'bg-amber-100 text-amber-800' :
                                   (status.state == 'PUBLISHED' ? 'bg-emerald-100 text-emerald-700' :
-                                  (status.state == 'REJECTED' or status.state == 'FAILED' ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-700')))}"
+                                  (status.state == 'REJECTED' or status.state.startsWith('FAILED') ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-700')))}"
                   th:text="${status.state}">RUNNING</span>
         </div>
         <div class="text-xs text-slate-500 flex items-center gap-3">
@@ -34,6 +36,11 @@
     <div th:if="${status.showSlowHint}"
          class="rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-xs text-blue-800">
         Still working—long completions over HTTP/1.1 can take up to 3 minutes. You can safely keep this tab open.
+    </div>
+    <div th:if="${status.isRunning}"
+         class="rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-xs text-blue-800"
+         role="status">
+        The pipeline is running. You can return to Runs or start another topic; this run will continue.
     </div>
 
     <!-- Steps -->
@@ -57,7 +64,8 @@
                       th:text="${step.status}">PENDING</span>
             </div>
             <div class="text-xs text-slate-600 line-clamp-2"
-                 th:text="${step.modelName != null ? step.modelName : 'Waiting for model...'}">model</div>
+                 th:text="${step.status == 'RUNNING' ? 'Model request in progress…' :
+                          (step.modelName != null ? step.modelName : 'Waiting for model…')}">model</div>
             <div class="text-[11px] text-slate-500 flex justify-between">
                 <span th:text="${step.latencyMs != null ? step.latencyMs + ' ms' : '—'}">—</span>
                 <span th:if="${step.errorCode != null}" class="text-red-600 font-medium" th:text="${step.errorCode}">ERR</span>

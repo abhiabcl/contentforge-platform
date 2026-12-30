@@ -11,6 +11,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -19,11 +21,15 @@ import org.springframework.stereotype.Component;
 @Component
 public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
 
+    private static final Logger log = LoggerFactory.getLogger(WriterAgent.class);
+
     private static final String SYSTEM_PROMPT = """
             You are WriterAgent. Given a topic description, optional research findings,
             and optional reviewer feedback, produce a clear technical article and concise
             social copy as structured output matching WriterOutput. Keep slug URL-safe
-            (lowercase letters, numbers, and hyphens).
+            (lowercase letters, numbers, and hyphens). When revising, update the previous
+            draft in place: preserve correct content not addressed by the reviewer, keep
+            the original topic, and do not replace it with an unrelated article.
             """;
 
     private final StructuredLlmGateway gateway;
@@ -91,6 +97,16 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
             Object researchContext = (input != null && input.research() != null)
                     ? input.research()
                     : priorArtifacts.get("ResearchAgent");
+            Object previousDraft = revision > 1 ? priorArtifacts.get("WriterAgent") : null;
+
+            log.info("[AGENT] start name={} runId={} revision={} provider={} model={} topicChars={} researchPresent={}",
+                    agentName(),
+                    ctx != null ? ctx.runId() : null,
+                    revision,
+                    aiProps.provider(),
+                    aiProps.models().writer(),
+                    topic.length(),
+                    researchContext != null);
 
             StringBuilder userPrompt = new StringBuilder();
             userPrompt.append("Topic: ").append(topic).append("\n");
@@ -98,22 +114,39 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
             if (researchContext != null) {
                 userPrompt.append("Research context: ").append(researchContext).append("\n");
             }
+            if (previousDraft != null) {
+                userPrompt.append("Previous draft to revise:\n").append(previousDraft).append("\n");
+            }
             if (!feedbackInstruction.isBlank()) {
                 userPrompt.append(feedbackInstruction.trim()).append("\n");
             }
 
             StructuredLlmGateway.LlmResult<WriterOutput> result = gateway.callStructured(
                     writerChatClient,
-                    aiProps.models().writer(),
                     SYSTEM_PROMPT,
                     userPrompt.toString(),
+                    aiProps.models().writer(),
                     WriterOutput.class
             );
 
             telemetrySink.record(ctx.runId(), revision, agentName(), result);
-            return result.value();
+            WriterOutput output = result.value();
+            log.info("[AGENT] completed name={} runId={} revision={} titleChars={} bodyChars={} citations={}",
+                    agentName(),
+                    ctx != null ? ctx.runId() : null,
+                    revision,
+                    output.title() != null ? output.title().length() : 0,
+                    output.bodyMarkdown() != null ? output.bodyMarkdown().length() : 0,
+                    output.citations() != null ? output.citations().size() : 0);
+            return output;
         }
 
+        log.info("[AGENT] fallback name={} runId={} revision={} provider={} reason={}",
+                agentName(),
+                ctx != null ? ctx.runId() : null,
+                revision,
+                aiProps != null ? aiProps.provider() : null,
+                writerChatClient == null ? "chat_client_unavailable" : "non_live_provider");
         return draftContent(input, priorArtifacts, feedbackInstruction, revision);
     }
 
@@ -130,26 +163,62 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
         String slug = toSlug(revision > 1 ? topic + "-rev-" + revision : topic);
 
         StringBuilder body = new StringBuilder();
-        body.append("# ").append(title).append("\n\n");
-        body.append("Draft generated for revision ").append(revision).append(".\n");
+        Object previousDraft = revision > 1 ? priorArtifacts.get("WriterAgent") : null;
+        String previousBody = artifactBody(previousDraft);
+        if (previousBody != null && !previousBody.isBlank()) {
+            body.append(updateDraftHeading(previousBody.trim(), title)).append("\n\n");
+        } else {
+            body.append("# ").append(title).append("\n\n");
+            body.append("Draft generated for revision ").append(revision).append(".\n");
 
-        if (input != null && input.research() != null) {
-            body.append("\n## Research Summary\n");
-            body.append(input.research()).append("\n");
-        } else if (priorArtifacts.containsKey("ResearchAgent")) {
-            body.append("\n## Research Context\n");
-            body.append(priorArtifacts.get("ResearchAgent")).append("\n");
+            if (input != null && input.research() != null) {
+                body.append("\n## Research Summary\n");
+                body.append(input.research()).append("\n");
+            } else if (priorArtifacts.containsKey("ResearchAgent")) {
+                body.append("\n## Research Context\n");
+                body.append(priorArtifacts.get("ResearchAgent")).append("\n");
+            }
         }
 
         if (!feedbackInstruction.isBlank()) {
-            body.append("\n## Revisions Applied").append(feedbackInstruction).append("\n");
+            body.append("\n## Revisions Applied\n").append(feedbackInstruction.trim()).append("\n");
         }
 
         String socialCopy = revision > 1
                 ? "Updated post (Rev " + revision + "): " + title
                 : "New post: " + title;
 
-        return new WriterOutput(title, slug, body.toString(), socialCopy, List.of());
+        List<String> citations = artifactCitations(previousDraft);
+        return new WriterOutput(title, slug, body.toString(), socialCopy, citations);
+    }
+
+    private String artifactBody(Object artifact) {
+        if (artifact instanceof WriterOutput output) {
+            return output.bodyMarkdown();
+        }
+        if (artifact instanceof Map<?, ?> values) {
+            Object value = values.get("bodyMarkdown");
+            return value != null ? value.toString() : null;
+        }
+        return null;
+    }
+
+    private List<String> artifactCitations(Object artifact) {
+        if (artifact instanceof WriterOutput output) {
+            return output.citations() != null ? output.citations() : List.of();
+        }
+        if (artifact instanceof Map<?, ?> values && values.get("citations") instanceof List<?> citations) {
+            return citations.stream().filter(String.class::isInstance).map(String.class::cast).toList();
+        }
+        return List.of();
+    }
+
+    private String updateDraftHeading(String previousBody, String title) {
+        if (!previousBody.startsWith("# ")) {
+            return previousBody;
+        }
+        int headingEnd = previousBody.indexOf('\n');
+        return "# " + title + (headingEnd >= 0 ? previousBody.substring(headingEnd) : "");
     }
 
     private String toSlug(String value) {

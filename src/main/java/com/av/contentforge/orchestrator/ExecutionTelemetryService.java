@@ -21,6 +21,23 @@ public class ExecutionTelemetryService {
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordStarted(UUID runId, int revision, int attempt, String stepName, String modelName) {
+        jdbc.sql("""
+                INSERT INTO agent_executions (
+                    run_id, revision, attempt, step_name, model_name, status
+                ) VALUES (
+                    :runId, :revision, :attempt, :stepName, :modelName, 'RUNNING'
+                )
+                """)
+                .param("runId", runId)
+                .param("revision", Math.max(1, revision))
+                .param("attempt", Math.max(1, attempt))
+                .param("stepName", truncate(stepName, 80))
+                .param("modelName", truncate(modelName, 120))
+                .update();
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void recordFailure(
             UUID runId,
             int revision,

@@ -40,7 +40,7 @@
                 Start Run
             </button>
         </div>
-        <div id="start-feedback" class="hidden rounded-lg border px-3 py-2 text-xs"></div>
+        <div id="start-feedback" class="hidden rounded-lg border px-3 py-2 text-xs" role="status" aria-live="polite"></div>
     </form>
 
     <section class="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
@@ -61,7 +61,8 @@
                     <span class="px-2.5 py-0.5 rounded-full font-semibold"
                           th:classappend="${r.state == 'PUBLISHED' ? 'bg-emerald-100 text-emerald-700' :
                                           (r.state == 'PENDING_APPROVAL' ? 'bg-amber-100 text-amber-800' :
-                                          (r.state == 'RUNNING' or r.state == 'CREATED' ? 'bg-blue-100 text-blue-700' : 'bg-slate-200 text-slate-700'))}"
+                                          (r.state == 'RUNNING' or r.state == 'CREATED' ? 'bg-blue-100 text-blue-700' :
+                                          (r.state.startsWith('FAILED') or r.state == 'REJECTED' ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-700')))}"
                           th:text="${r.state}">STATE</span>
                 </div>
             </a>
@@ -80,6 +81,12 @@
             if (btn) btn.disabled = busy;
         }
 
+        function showStarting() {
+            feedback.innerHTML = '<span class="inline-flex items-center gap-2"><span class="h-3 w-3 animate-spin rounded-full border-2 border-blue-600 border-t-transparent"></span>Starting your run and opening live pipeline progress…</span>';
+            feedback.className = 'rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800';
+            feedback.classList.remove('hidden');
+        }
+
         function showError(msg) {
             feedback.textContent = msg;
             feedback.className = 'rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800';
@@ -87,8 +94,8 @@
         }
 
         form.addEventListener('htmx:beforeRequest', () => {
-            feedback.classList.add('hidden');
             setBusy(true);
+            showStarting();
         });
 
         form.addEventListener('htmx:afterRequest', (evt) => {
