@@ -3,6 +3,8 @@ package com.av.contentforge.agents;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -10,11 +12,13 @@ import static org.mockito.Mockito.when;
 
 import com.av.contentforge.ai.LlmRole;
 import com.av.contentforge.ai.LlmTelemetrySink;
+import com.av.contentforge.ai.PromptBudgeter;
 import com.av.contentforge.ai.StructuredLlmGateway;
 import com.av.contentforge.spi.WorkflowContext;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.mockito.ArgumentMatchers;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.ai.chat.client.ChatClient;
@@ -30,7 +34,7 @@ class WriterAgentTest {
                 eq(7L),
                 eq(LlmRole.WRITER),
                 anyString(),
-                anyString(),
+                anyList(),
                 eq(WriterOutput.class)
         )).thenReturn(new StructuredLlmGateway.LlmResult<>(expected, "writer-v7", 1, 1, 5));
 
@@ -57,7 +61,58 @@ class WriterAgentTest {
                 eq(7L),
                 eq(LlmRole.WRITER),
                 anyString(),
+                anyList(),
+                eq(WriterOutput.class)
+        );
+    }
+
+    @Test
+    void includesReviewerCommentsAsProtectedRevisionAcceptanceCriteria() {
+        StructuredLlmGateway gateway = mock(StructuredLlmGateway.class);
+        LlmTelemetrySink telemetrySink = mock(LlmTelemetrySink.class);
+        WriterOutput expected = new WriterOutput("Versioned", "versioned", "# Versioned", "Post", List.of());
+        when(gateway.callStructured(
+                eq(7L),
+                eq(LlmRole.WRITER),
                 anyString(),
+                anyList(),
+                eq(WriterOutput.class)
+        )).thenReturn(new StructuredLlmGateway.LlmResult<>(expected, "writer-v7", 1, 1, 5));
+
+        WriterAgent agent = new WriterAgent(
+                gateway,
+                null,
+                telemetrySink,
+                new StaticListableBeanFactory().getBeanProvider(ChatClient.class)
+        );
+        String reviewerNote = "Add a practical example and preserve the source citations.";
+        WorkflowContext context = new WorkflowContext(
+                UUID.randomUUID(),
+                "default",
+                UUID.randomUUID(),
+                1,
+                2,
+                Map.of("llmConfigVersion", 7L, "reviewerNotes", reviewerNote),
+                Map.of(
+                        "WriterAgent", Map.of(
+                                "title", "Versioned",
+                                "bodyMarkdown", "Existing accurate body.",
+                                "citations", List.of("https://example.com/source")
+                        ),
+                        "ResearchAgent", Map.of("sources", List.of("source summary"))
+                )
+        );
+
+        agent.execute(context, new WriterInput("Versioned", null));
+
+        verify(gateway).callStructured(
+                eq(7L),
+                eq(LlmRole.WRITER),
+                argThat(systemPrompt -> systemPrompt.contains("acceptance")),
+                ArgumentMatchers.<List<PromptBudgeter.Section>>argThat(sections -> sections.stream().anyMatch(section ->
+                        section.required()
+                                && section.name().contains("Reviewer feedback")
+                                && section.content().equals(reviewerNote))),
                 eq(WriterOutput.class)
         );
     }

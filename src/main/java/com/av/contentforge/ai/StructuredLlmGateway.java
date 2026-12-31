@@ -2,10 +2,12 @@ package com.av.contentforge.ai;
 
 import com.av.contentforge.config.LlmRuntimeConfiguration;
 import com.av.contentforge.config.LlmSettingsService;
+import com.av.contentforge.ai.GeminiInteractionsClient.InteractionResponse;
 import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -15,6 +17,8 @@ import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.converter.BeanOutputConverter;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -27,15 +31,24 @@ public class StructuredLlmGateway {
     private final LlmTelemetrySink telemetrySink;
     private final LlmSettingsService settingsService;
     private final LlmRuntimeClientRegistry runtimeClientRegistry;
+    private final GeminiInteractionsClient geminiInteractionsClient;
+    private final PromptBudgeter promptBudgeter;
+    private final int defaultMaxInputTokens;
 
     public StructuredLlmGateway(
             LlmTelemetrySink telemetrySink,
             LlmSettingsService settingsService,
-            LlmRuntimeClientRegistry runtimeClientRegistry
+            LlmRuntimeClientRegistry runtimeClientRegistry,
+            GeminiInteractionsClient geminiInteractionsClient,
+            PromptBudgeter promptBudgeter,
+            @Value("${contentforge.llm.max-input-tokens:500}") int defaultMaxInputTokens
     ) {
         this.telemetrySink = telemetrySink;
         this.settingsService = settingsService;
         this.runtimeClientRegistry = runtimeClientRegistry;
+        this.geminiInteractionsClient = geminiInteractionsClient;
+        this.promptBudgeter = promptBudgeter;
+        this.defaultMaxInputTokens = defaultMaxInputTokens;
     }
 
     public record LlmResult<T>(
@@ -100,15 +113,39 @@ public class StructuredLlmGateway {
             String userPrompt,
             Class<T> responseType
     ) {
+        return callStructured(
+                configurationVersion,
+                role,
+                systemPrompt,
+                List.of(PromptBudgeter.Section.required("User request", userPrompt)),
+                responseType
+        );
+    }
+
+    public <T> LlmResult<T> callStructured(
+            long configurationVersion,
+            LlmRole role,
+            String systemPrompt,
+            List<PromptBudgeter.Section> userSections,
+            Class<T> responseType
+    ) {
         LlmRuntimeConfiguration runtimeConfiguration = settingsService.runtimeConfiguration(configurationVersion);
         String modelName = runtimeClientRegistry.modelFor(runtimeConfiguration.configuration(), role);
+        ChatClient client = "openai-compatible".equals(runtimeConfiguration.configuration().provider())
+                ? runtimeClientRegistry.clientFor(runtimeConfiguration, role)
+                : null;
+        int transientRetries = "gemini-interactions".equals(runtimeConfiguration.configuration().provider())
+                ? runtimeConfiguration.configuration().maxRetries()
+                : 0;
         return callStructured(
-                runtimeClientRegistry.clientFor(runtimeConfiguration, role),
+                runtimeConfiguration,
+                role,
+                client,
                 systemPrompt,
-                userPrompt,
+                userSections,
                 modelName,
                 responseType,
-                0
+                transientRetries
         );
     }
 
@@ -119,63 +156,161 @@ public class StructuredLlmGateway {
             String modelName,
             Class<T> responseType
     ) {
-        return callStructured(client, systemPrompt, userPrompt, modelName, responseType, MAX_TRANSIENT_RETRIES);
+        return callStructured(
+                client,
+                systemPrompt,
+                List.of(PromptBudgeter.Section.required("User request", userPrompt)),
+                modelName,
+                responseType
+        );
+    }
+
+    public <T> LlmResult<T> callStructured(
+            ChatClient client,
+            String systemPrompt,
+            List<PromptBudgeter.Section> userSections,
+            String modelName,
+            Class<T> responseType
+    ) {
+        return callStructured(
+                null,
+                null,
+                client,
+                systemPrompt,
+                userSections,
+                modelName,
+                responseType,
+                MAX_TRANSIENT_RETRIES
+        );
     }
 
     private <T> LlmResult<T> callStructured(
+            LlmRuntimeConfiguration runtimeConfiguration,
+            LlmRole role,
             ChatClient client,
             String systemPrompt,
-            String userPrompt,
+            List<PromptBudgeter.Section> userSections,
             String modelName,
             Class<T> responseType,
             int maxTransientRetries
     ) {
+        return callStructured(
+                runtimeConfiguration,
+                role,
+                client,
+                systemPrompt,
+                userSections,
+                modelName,
+                responseType,
+                maxTransientRetries,
+                defaultMaxInputTokens
+        );
+    }
+
+    private <T> LlmResult<T> callStructured(
+            LlmRuntimeConfiguration runtimeConfiguration,
+            LlmRole role,
+            ChatClient client,
+            String systemPrompt,
+            List<PromptBudgeter.Section> userSections,
+            String modelName,
+            Class<T> responseType,
+            int maxTransientRetries,
+            int fallbackMaxInputTokens
+    ) {
+        BeanOutputConverter<T> converter = new BeanOutputConverter<>(responseType);
+        String structuredSystemPrompt = systemPrompt + "\n\nOutput format:\n" + converter.getFormat();
+        int maxInputTokens = runtimeConfiguration == null
+                ? fallbackMaxInputTokens
+                : runtimeConfiguration.configuration().maxInputTokens();
+        PromptBudgeter.BudgetedPrompt prompt = promptBudgeter.fit(
+                structuredSystemPrompt,
+                userSections,
+                maxInputTokens
+        );
+
         StepContext ctx = STEP_CONTEXT.get();
         String corrId = ctx != null ? ctx.correlationId() : "none";
+        String provider = runtimeConfiguration == null
+                ? "openai-compatible"
+                : runtimeConfiguration.configuration().provider();
+        Long configurationVersion = runtimeConfiguration == null
+                ? null
+                : runtimeConfiguration.configuration().version();
         int attempt = 0;
 
         while (true) {
             attempt++;
             Instant start = Instant.now();
-            log.info("[LLM] start corrId={} runId={} rev={} step={} model={} responseType={} attempt={}/{} systemPromptChars={} userPromptChars={}",
+            log.info("[LLM] start corrId={} runId={} rev={} step={} provider={} configVersion={} model={} responseType={} attempt={}/{} systemPromptChars={} userPromptChars={} estimatedInputTokens={} promptCompacted={}",
                     corrId,
                     ctx != null ? ctx.runId() : null,
                     ctx != null ? ctx.revision() : null,
                     ctx != null ? ctx.stepName() : null,
+                    provider,
+                    configurationVersion,
                     modelName,
                     responseType.getSimpleName(),
                     attempt,
                     maxTransientRetries + 1,
-                    systemPrompt.length(),
-                    userPrompt.length());
+                    prompt.systemPrompt().length(),
+                    prompt.userPrompt().length(),
+                    prompt.estimatedInputTokens(),
+                    prompt.compacted());
 
+            String genId = null;
+            int promptTokens = 0;
+            int completionTokens = 0;
+            String responseStatus = "unknown";
+            int maxOutputTokens = runtimeConfiguration == null
+                    ? 0
+                    : runtimeConfiguration.configuration().maxTokens();
             try {
-                var responseSpec = client.prompt()
-                        .system(systemPrompt)
-                        .user(userPrompt)
-                        .call();
-
-                var chatClientResponse = responseSpec.chatClientResponse();
-                ChatResponse rawResponse = chatClientResponse != null
-                        ? chatClientResponse.chatResponse()
-                        : null;
-
-                T parsed = chatClientResponse != null
-                        ? responseSpec.entity(responseType)
-                        : null;
+                ChatResponse rawResponse = null;
+                T parsed;
+                if (runtimeConfiguration != null
+                        && "gemini-interactions".equals(runtimeConfiguration.configuration().provider())) {
+                    InteractionResponse response = geminiInteractionsClient.complete(
+                            runtimeConfiguration,
+                            modelName,
+                            prompt.systemPrompt(),
+                            prompt.userPrompt(),
+                            runtimeConfiguration.configuration().temperature(),
+                            runtimeConfiguration.configuration().topP(),
+                            runtimeConfiguration.configuration().maxTokens(),
+                            runtimeConfiguration.configuration().requestTimeoutSeconds(),
+                            responseType
+                    );
+                    genId = response.generationId();
+                    promptTokens = response.inputTokens();
+                    completionTokens = response.outputTokens();
+                    responseStatus = response.status();
+                    log.info("[LLM] provider_response corrId={} genId={} model={} interactionStatus={} promptTokens={} completionTokens={}",
+                            corrId, genId, modelName, responseStatus, promptTokens, completionTokens);
+                    parsed = converter.convert(response.text());
+                } else {
+                    var responseSpec = client.prompt()
+                            .system(prompt.systemPrompt())
+                            .user(prompt.userPrompt())
+                            .call();
+                    var chatClientResponse = responseSpec.chatClientResponse();
+                    rawResponse = chatClientResponse != null
+                            ? chatClientResponse.chatResponse()
+                            : null;
+                    parsed = chatClientResponse == null ? null : converter.convert(responseSpec.content());
+                    Usage usage = rawResponse != null ? rawResponse.getMetadata().getUsage() : null;
+                    genId = (rawResponse != null && rawResponse.getMetadata() != null)
+                            ? rawResponse.getMetadata().getId()
+                            : null;
+                    promptTokens = usage != null && usage.getPromptTokens() != null
+                            ? usage.getPromptTokens()
+                            : 0;
+                    completionTokens = usage != null && usage.getCompletionTokens() != null
+                            ? usage.getCompletionTokens()
+                            : 0;
+                }
 
                 Duration elapsed = Duration.between(start, Instant.now());
-                Usage usage = rawResponse != null ? rawResponse.getMetadata().getUsage() : null;
-                String genId = (rawResponse != null && rawResponse.getMetadata() != null)
-                        ? rawResponse.getMetadata().getId()
-                        : null;
-
-                int promptTokens = usage != null && usage.getPromptTokens() != null
-                        ? usage.getPromptTokens()
-                        : 0;
-                int completionTokens = usage != null && usage.getCompletionTokens() != null
-                        ? usage.getCompletionTokens()
-                        : 0;
 
                 log.info("[LLM] completed corrId={} genId={} runId={} rev={} step={} model={} responseType={} attempt={} elapsedMs={} promptTokens={} completionTokens={}",
                         corrId,
@@ -204,13 +339,22 @@ public class StructuredLlmGateway {
             } catch (Exception ex) {
                 Duration elapsed = Duration.between(start, Instant.now());
                 boolean retryable = attempt <= maxTransientRetries && isTransientReadReset(ex);
+                boolean outputLimitReached = maxOutputTokens > 0 && completionTokens >= maxOutputTokens;
 
-                log.warn("[LLM] failed corrId={} runId={} rev={} step={} model={} attempt={} elapsedMs={} retryable={} error={}: {}",
+                log.warn("[LLM] failed corrId={} runId={} rev={} step={} provider={} configVersion={} model={} genId={} responseStatus={} promptTokens={} completionTokens={} maxOutputTokens={} outputLimitReached={} attempt={} elapsedMs={} retryable={} error={}: {}",
                         corrId,
                         ctx != null ? ctx.runId() : null,
                         ctx != null ? ctx.revision() : null,
                         ctx != null ? ctx.stepName() : null,
+                        provider,
+                        configurationVersion,
                         modelName,
+                        genId,
+                        responseStatus,
+                        promptTokens,
+                        completionTokens,
+                        maxOutputTokens > 0 ? maxOutputTokens : null,
+                        outputLimitReached,
                         attempt,
                         elapsed.toMillis(),
                         retryable,
@@ -246,7 +390,12 @@ public class StructuredLlmGateway {
                     || name.contains("OpenAIInvalidDataException")
                     || name.contains("StreamResetException")
                     || msg.contains("CANCEL")
-                    || msg.contains("Error reading response")) {
+                    || msg.contains("Error reading response")
+                    || msg.contains("HTTP 429")
+                    || msg.contains("HTTP 500")
+                    || msg.contains("HTTP 502")
+                    || msg.contains("HTTP 503")
+                    || msg.contains("HTTP 504")) {
                 return true;
             }
             curr = curr.getCause();

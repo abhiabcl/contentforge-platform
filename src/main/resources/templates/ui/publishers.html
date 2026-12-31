@@ -13,6 +13,10 @@
         <nav class="flex items-center gap-4 text-xs font-medium">
             <a href="/ui/llm" class="text-blue-700 hover:text-blue-900">LLM settings</a>
             <a href="/ui/runs" class="text-blue-700 hover:text-blue-900">Back to Recent Runs</a>
+            <form method="post" th:action="@{/logout}">
+                <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
+                <button type="submit" class="text-slate-600 hover:text-slate-900">Sign out</button>
+            </form>
         </nav>
     </div>
 </header>
@@ -44,6 +48,7 @@
         <form method="post"
               th:action="@{/ui/publishers/{platform}(platform=${publisher.platform})}"
               class="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
             <label class="flex items-center gap-2 text-xs font-medium text-slate-700">
                 <input type="checkbox" name="enabled" value="true"
                        th:checked="${publisher.enabled}"
@@ -55,9 +60,14 @@
                 <span>Content format</span>
                 <select name="contentType" required
                         class="w-full rounded-md border border-slate-300 bg-white px-3 py-2">
-                    <option value="SOCIAL" th:selected="${publisher.contentType == 'SOCIAL'}">Social post</option>
-                    <option value="BLOG" th:selected="${publisher.contentType == 'BLOG'}">Blog article</option>
-                    <option value="BOTH" th:selected="${publisher.contentType == 'BOTH'}">Both / general</option>
+                    <option th:if="${publisher.platform == 'GHOST'}"
+                            value="BLOG" selected>Full blog article</option>
+                    <option th:unless="${publisher.platform == 'GHOST'}"
+                            value="SOCIAL" th:selected="${publisher.contentType == 'SOCIAL'}">Social post</option>
+                    <option th:unless="${publisher.platform == 'GHOST'}"
+                            value="BLOG" th:selected="${publisher.contentType == 'BLOG'}">Blog article</option>
+                    <option th:unless="${publisher.platform == 'GHOST'}"
+                            value="BOTH" th:selected="${publisher.contentType == 'BOTH'}">Both / general</option>
                 </select>
             </label>
 

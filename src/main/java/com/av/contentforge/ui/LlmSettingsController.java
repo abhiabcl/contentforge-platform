@@ -34,21 +34,26 @@ public class LlmSettingsController {
     }
 
     @GetMapping
-    public String settings(Model model) {
+    public String settings(
+            Model model,
+            @RequestParam(required = false) String provider
+    ) {
         Optional<LlmConfiguration> activeConfiguration = settingsService.activeConfiguration();
-        LlmConfiguration configuration = activeConfiguration.orElseGet(settingsService::currentForDisplay);
+        String selectedProvider = provider != null
+                ? provider
+                : activeConfiguration.map(LlmConfiguration::provider)
+                        .orElseGet(() -> settingsService.currentForDisplay().provider());
+        LlmConfiguration configuration = settingsService.configurationForProvider(selectedProvider);
         model.addAttribute("settings", configuration);
-        model.addAttribute(
-                "credentialConfigured",
-                activeConfiguration.isPresent()
-                        ? configuration.credentialConfigured()
-                        : settingsService.bootstrapCredentialConfigured()
-        );
+        model.addAttribute("credentialConfigured", configuration.credentialConfigured());
+        model.addAttribute("activeProvider", activeConfiguration.map(LlmConfiguration::provider).orElse(null));
+        model.addAttribute("activeVersion", activeConfiguration.map(LlmConfiguration::version).orElse(0L));
         return "ui/llm-settings";
     }
 
     @PostMapping
     public String save(
+            @RequestParam String provider,
             @RequestParam String endpointUrl,
             @RequestParam String researchModel,
             @RequestParam String writerModel,
@@ -56,6 +61,7 @@ public class LlmSettingsController {
             @RequestParam double temperature,
             @RequestParam double topP,
             @RequestParam int maxTokens,
+            @RequestParam int maxInputTokens,
             @RequestParam int requestTimeoutSeconds,
             @RequestParam int maxRetries,
             @RequestParam int maxRevisions,
@@ -66,6 +72,7 @@ public class LlmSettingsController {
     ) {
         try {
             LlmConfiguration saved = settingsService.save(new LlmSettingsUpdate(
+                    provider,
                     endpointUrl,
                     researchModel,
                     writerModel,
@@ -73,6 +80,7 @@ public class LlmSettingsController {
                     temperature,
                     topP,
                     maxTokens,
+                    maxInputTokens,
                     requestTimeoutSeconds,
                     maxRetries,
                     maxRevisions,

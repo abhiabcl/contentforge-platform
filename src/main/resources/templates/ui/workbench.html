@@ -27,11 +27,60 @@
             <span id="header-state-badge"
                   class="px-2.5 py-1 text-xs font-semibold rounded-full bg-slate-200 text-slate-700"
                   th:text="${thread.state}">CREATED</span>
+            <form method="post" th:action="@{/logout}">
+                <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
+                <button type="submit" class="text-xs font-medium text-slate-600 hover:text-slate-900">Sign out</button>
+            </form>
         </div>
     </header>
 
     <!-- Pipeline Step Rail -->
     <div th:replace="~{ui/fragments/step-rail :: stepRail}"></div>
+
+    <div th:if="${publishSuccess != null}"
+         class="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+         role="status" th:text="${publishSuccess}">Content published.</div>
+    <div th:if="${publishError != null}"
+         class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+         role="alert" th:text="${publishError}">Publishing retry failed.</div>
+
+    <section th:if="${canAdminister and (thread.state == 'FAILED_PUBLISH' or thread.state == 'PARTIAL_FAILURE')}"
+             class="rounded-xl border border-amber-200 bg-white p-4 shadow-sm space-y-3">
+        <div>
+            <h2 class="text-sm font-semibold text-slate-900">Publishing failed</h2>
+            <p class="mt-1 text-xs text-slate-600">
+                Retry the saved approved content. Already-published destinations are skipped; AI agents will not run.
+            </p>
+        </div>
+        <form method="post"
+              th:action="@{/ui/runs/{id}/publish/retry(id=${thread.runId})}"
+              onsubmit="return confirm('Retry publishing the saved content without running AI?');">
+            <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
+            <button type="submit"
+                    class="rounded-lg bg-amber-700 px-3.5 py-2 text-sm font-semibold text-white hover:bg-amber-800">
+                Retry publish (no AI)
+            </button>
+        </form>
+    </section>
+
+    <section th:if="${canAdminister and thread.ghostPostPublished}"
+             class="rounded-xl border border-blue-200 bg-white p-4 shadow-sm space-y-3">
+        <div>
+            <h2 class="text-sm font-semibold text-slate-900">Update the existing Ghost article</h2>
+            <p class="mt-1 text-xs text-slate-600">
+                Replace its body with the full saved article from this run. The existing Ghost post is updated in place; AI will not run.
+            </p>
+        </div>
+        <form method="post"
+              th:action="@{/ui/runs/{id}/publish/republish(id=${thread.runId})}"
+              onsubmit="return confirm('Replace the live Ghost post content with the full saved article?');">
+            <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
+            <button type="submit"
+                    class="rounded-lg bg-blue-700 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-800">
+                Update Ghost with full article
+            </button>
+        </form>
+    </section>
 
     <!-- Thread Fragment (matches UiController: "ui/workbench :: thread") -->
     <section th:fragment="thread"
@@ -69,6 +118,7 @@
 
     <!-- Decision Footer -->
     <footer id="decision-footer"
+            th:if="${canReview}"
             th:classappend="${thread.state != 'PENDING_APPROVAL'} ? 'hidden' : ''"
             class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
         <div id="decision-feedback" class="min-h-[1rem]" aria-live="polite"></div>
@@ -87,8 +137,8 @@
               th:hx-post="@{/ui/runs/{id}/decisions(id=${thread.runId})}"
               hx-swap="none"
               class="space-y-3">
+            <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
             <input type="hidden" name="expectedRevision" th:value="${thread.activeRevision}">
-            <input type="hidden" name="actorId" value="reviewer-ui">
 
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                 <span>Approving publishes to the destinations selected when this run started.</span>

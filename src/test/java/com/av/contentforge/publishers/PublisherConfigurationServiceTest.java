@@ -122,6 +122,13 @@ class PublisherConfigurationServiceTest {
     }
 
     @Test
+    void requiresGhostToUseFullBlogArticleFormat() {
+        assertThrows(IllegalArgumentException.class, () -> configurationService.update(
+                "GHOST", true, 0, "SOCIAL", "API_KEY", null, null,
+                null, null, Map.of(), false));
+    }
+
+    @Test
     void rejectsWrongAuthenticationTypeAndUntrustedFixedProviderHosts() {
         assertThrows(IllegalArgumentException.class, () -> configurationService.update(
                 "X", true, 280, "SOCIAL", "API_KEY", null, "https://api.x.com",

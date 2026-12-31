@@ -3,6 +3,7 @@ package com.av.contentforge.agents;
 import com.av.contentforge.ai.LlmTelemetrySink;
 import com.av.contentforge.ai.LlmRole;
 import com.av.contentforge.ai.LlmRunConfigurationSnapshot;
+import com.av.contentforge.ai.PromptBudgeter;
 import com.av.contentforge.ai.StructuredLlmGateway;
 import com.av.contentforge.config.ContentForgeAiProperties;
 import com.av.contentforge.spi.AgentStep;
@@ -41,8 +42,11 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
             platformPosts entry for each requested destination, following its format,
             character limit, and generation instructions. Keep slug URL-safe
             (lowercase letters, numbers, and hyphens). When revising, update the previous
-            draft in place: preserve correct content not addressed by the reviewer, keep
-            the original topic, and do not replace it with an unrelated article.
+            draft in place. Treat every actionable reviewer comment as an acceptance
+            criterion; address it explicitly while preserving accurate, correct material
+            that the reviewer did not ask to change. Keep the original topic and citations,
+            do not invent review comments, and do not replace the draft with an unrelated
+            article. Return only the requested structured output.
             """;
 
     private final StructuredLlmGateway gateway;
@@ -114,46 +118,67 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
                     : priorArtifacts.get("ResearchAgent");
             Object previousDraft = revision > 1 ? priorArtifacts.get("WriterAgent") : null;
 
-            log.info("[AGENT] start name={} runId={} revision={} provider={} model={} topicChars={} researchPresent={}",
+            log.info("[AGENT] start name={} runId={} revision={} configVersion={} bootstrapProvider={} bootstrapModel={} topicChars={} researchPresent={}",
                     agentName(),
                     ctx != null ? ctx.runId() : null,
                     revision,
-                    configVersion.isPresent()
-                            ? "openai-compatible"
-                            : (aiProps != null ? aiProps.provider() : null),
-                    configVersion.isPresent()
-                            ? "config-version-" + configVersion.get()
-                            : (aiProps != null ? aiProps.models().writer() : null),
+                    configVersion.orElse(null),
+                    configVersion.isPresent() ? null : (aiProps != null ? aiProps.provider() : null),
+                    configVersion.isPresent() ? null : (aiProps != null ? aiProps.models().writer() : null),
                     topic.length(),
                     researchContext != null);
 
-            StringBuilder userPrompt = new StringBuilder();
-            userPrompt.append("Topic: ").append(topic).append("\n");
-            userPrompt.append("Revision: ").append(revision).append("\n");
+            List<PromptBudgeter.Section> userSections = new ArrayList<>();
+            userSections.add(PromptBudgeter.Section.required("Topic", topic));
+            userSections.add(PromptBudgeter.Section.required("Revision", Integer.toString(revision)));
+            if (!feedbackInstruction.isBlank()) {
+                userSections.add(PromptBudgeter.Section.required(
+                        "Reviewer feedback acceptance criteria",
+                        reviewerNotes
+                ));
+            }
             if (researchContext != null) {
-                userPrompt.append("Research context: ").append(researchContext).append("\n");
+                userSections.add(PromptBudgeter.Section.optional(
+                        "Research context",
+                        AgentPromptContextFormatter.research(researchContext),
+                        10
+                ));
             }
             if (previousDraft != null) {
-                userPrompt.append("Previous draft to revise:\n").append(previousDraft).append("\n");
-            }
-            if (!feedbackInstruction.isBlank()) {
-                userPrompt.append(feedbackInstruction.trim()).append("\n");
+                userSections.add(PromptBudgeter.Section.optional(
+                        "Previous draft to revise; preserve correct unaddressed content",
+                        AgentPromptContextFormatter.draft(previousDraft),
+                        20
+                ));
             }
             if (!platformSpecs.isEmpty()) {
-                userPrompt.append("Requested platform destinations:\n");
+                StringBuilder platformRequirements = new StringBuilder();
+                StringBuilder editorialGuidance = new StringBuilder();
                 for (PlatformSpec spec : platformSpecs) {
-                    userPrompt.append("- ").append(spec.platform())
+                    platformRequirements.append("- ").append(spec.platform())
                             .append(" (").append(spec.displayName()).append("), format=")
                             .append(spec.contentType())
                             .append(", maxCharacters=")
                             .append(spec.maxCharacters() == 0 ? "unlimited" : spec.maxCharacters());
                     if (spec.generationInstructions() != null) {
-                        userPrompt.append(", editorial guidance=").append(spec.generationInstructions());
+                        editorialGuidance.append("- ").append(spec.platform())
+                                .append(": ").append(spec.generationInstructions()).append("\n");
                     }
-                    userPrompt.append("\n");
+                    platformRequirements.append("\n");
                 }
-                userPrompt.append("Return platformPosts as a map keyed by the exact platform codes above. ")
-                        .append("Respect each character limit; do not include API credentials or endpoint data.\n");
+                platformRequirements.append("Return platformPosts keyed by the exact platform codes above. ")
+                        .append("Respect each character limit; do not include API credentials or endpoint data.");
+                userSections.add(PromptBudgeter.Section.required(
+                        "Requested platform destinations",
+                        platformRequirements.toString()
+                ));
+                if (!editorialGuidance.isEmpty()) {
+                    userSections.add(PromptBudgeter.Section.optional(
+                            "Optional editorial guidance",
+                            editorialGuidance.toString(),
+                            5
+                    ));
+                }
             }
 
             StructuredLlmGateway.LlmResult<WriterOutput> result = configVersion.isPresent()
@@ -161,13 +186,13 @@ public class WriterAgent implements AgentStep<WriterInput, WriterOutput> {
                             configVersion.get(),
                             LlmRole.WRITER,
                             SYSTEM_PROMPT,
-                            userPrompt.toString(),
+                            userSections,
                             WriterOutput.class
                     )
                     : gateway.callStructured(
                             writerChatClient,
                             SYSTEM_PROMPT,
-                            userPrompt.toString(),
+                            userSections,
                             aiProps.models().writer(),
                             WriterOutput.class
                     );

@@ -39,7 +39,7 @@ Browser / API client
           /    |     \
  Research  Writer  Critic
     |        |       |
-    +-- StructuredLlmGateway -- versioned runtime client registry -- OpenAI-compatible API
+    +-- StructuredLlmGateway -- versioned provider clients -- OpenAI-compatible / Gemini Interactions
                                       |
                            encrypted LLM config versions
                 |
@@ -58,8 +58,9 @@ Browser / API client
 - **Orchestration** (`orchestrator`): state transitions, step dispatch, artifacts, revisions, execution metadata.
 - **Agent SPI** (`spi`): typed `AgentStep<I,O>` and publisher contracts; implementations should depend on these contracts rather than concrete adapters.
 - **Agents** (`agents`): content generation and review; no direct persistence or HTTP controller responsibilities.
-- **AI integration** (`ai`, `config`): model/client setup, structured calls, timeouts, retry policy, correlation, and LLM telemetry.
-- **LLM settings** (`LlmSettingsController`, `LlmSettingsService`, `LlmRuntimeClientRegistry`): global OpenAI-compatible endpoint, encrypted credential, per-role models, generation options, retry/timeout settings, and revision/cost budgets.
+- **AI integration** (`ai`, `config`): provider clients for OpenAI-compatible chat completions and Google Gemini Interactions, structured calls, estimated input prompt budgets, timeouts, retry policy, correlation, and LLM telemetry.
+- **LLM settings** (`LlmSettingsController`, `LlmSettingsService`, `LlmRuntimeClientRegistry`): global provider/endpoint, encrypted credential, per-role models, generation options, estimated input token budget, retry/timeout settings, and revision/cost budgets; routes require `ADMIN`. `application.properties` and environment variables supply defaults until the first saved database version.
+- **Security** (`security`): database-backed accounts, BCrypt password hashes, session-based login, CSRF protection, `ADMIN`/`EDITOR`/`REVIEWER` authorization, and first-admin bootstrap through deployment environment variables.
 - **Publishing** (`publishers`): X, LinkedIn, WordPress, Ghost, and mock adapters; bounded parallel dispatch; per-destination leases and attempt persistence.
 - **Publisher configuration** (`PublisherConfigurationService`): app-wide platform profiles, generation constraints, API metadata, encrypted credentials, and available adapter status.
 - **Database**: PostgreSQL JSONB and Flyway migrations. Runtime schema is validated by Hibernate, not generated from entities.
@@ -83,9 +84,11 @@ Browser / API client
 - Artifacts are append-only and unique by `(run_id, step_name, revision)`. Do not update an existing artifact to represent a new revision.
 - `WorkflowContext.priorArtifacts` carries previous output into later agent steps. Keep workflow inputs separate from generated artifacts.
 - Selected destinations and prompt-safe platform profiles are snapshotted in the run input and `workflow_runs.target_platforms`; revisions reuse that snapshot so config edits do not silently change an in-progress run.
-- A run snapshots the active LLM configuration version and revision budget at creation. `llm_configuration_versions` is append-only; each revision resolves that exact version, so saving settings affects new runs without restarting the service or changing in-flight/existing runs. Runtime ChatClients are cached by immutable version and role with a bounded cache.
-- LLM API credentials are encrypted with AES-GCM in `llm_configuration_versions.encrypted_api_key`; set `LLM_CREDENTIALS_ENCRYPTION_KEY` to a base64-encoded 32-byte key. Never log or render the credential. The settings page is global and must be protected by deployment access controls because the application has no built-in authentication.
-- A connection test performs a real provider request and can incur usage charges. Model and endpoint support is limited to OpenAI-compatible chat-completions APIs.
+- A run snapshots the active LLM configuration version and revision budget at creation. `llm_configuration_versions` is append-only and stores independent provider profiles; the settings UI loads the latest version for the selected provider, while saving activates that version globally for new runs. Each revision resolves its exact snapshot, so existing runs remain unchanged. OpenAI-compatible ChatClients are cached by immutable version and role with a bounded cache; Gemini Interactions requests use that same immutable configuration snapshot.
+- LLM API credentials are encrypted with AES-GCM in `llm_configuration_versions.encrypted_api_key`; set `LLM_CREDENTIALS_ENCRYPTION_KEY` to a base64-encoded 32-byte key. Never log or render the credential. The global settings page requires the built-in `ADMIN` role.
+- A connection test performs a real provider request and can incur usage charges. Provider modes are OpenAI-compatible chat completions and Google's native Interactions API.
+- Input prompt budgets are estimates derived from UTF-8 prompt size with reserved request overhead; they are not provider-tokenizer exact. Optional research, prior-draft, and editorial context is compacted before required topic/reviewer feedback is rejected.
+- Writer revisions explicitly treat reviewer comments as acceptance criteria, preserve accurate unmentioned draft content, and keep comments protected during prompt compaction.
 - `WriterOutput.platformPosts` contains one tailored draft per selected platform. Configured maximums are enforced as Unicode code-point limits; real adapters must additionally enforce provider-native length/format rules.
 - Approval publishes every selected destination concurrently through a bounded executor. Each provider call runs outside a database transaction; `publish_attempts` uses a per-run/platform idempotency key and lease to prevent concurrent duplicate attempts.
 - Failed or partially failed publishing can be retried through `POST /api/runs/{runId}/publish/retry`. A process crash after a provider accepts a post but before the result is persisted can still result in a duplicate on retry where the provider offers no idempotency support.
@@ -113,13 +116,13 @@ Browser / API client
 
 ### Known boundaries to preserve or address in separate work
 
-- Tenant and brand selection currently use default values in `WorkflowController`; this is not tenant isolation or an authorization system.
+- Tenant and brand selection currently use default values in `WorkflowController`; built-in authentication and roles do not provide tenant isolation.
 - The worker queue is in memory; startup recovery and distributed scheduling are not implemented.
 - LLM estimated cost remains zero unless the provider supplies an explicit value; do not treat it as provider-billed cost without reconciliation.
 - The optional maximum-run-cost field is persisted and snapshotted but is not enforced yet: current telemetry records token counts, not reliable provider pricing. Do not rely on it as a spending cap.
 - Exposed Actuator metrics may reveal operational data; protect the management interface at the deployment/network layer.
-- Publisher configuration and credentials are app-wide because the current application has no authenticated tenant/user settings boundary. Protect the settings page and workflow approval/retry APIs behind an authenticated gateway before deployment; never expose them to untrusted users.
-- LLM configuration and credentials are also app-wide and require the same deployment-layer access protection. Older configuration versions depend on retaining the same decryption key until no runs reference them.
+- Publisher configuration and credentials are app-wide. The settings page requires `ADMIN`, but per-tenant settings and data isolation are not implemented.
+- LLM configuration and credentials are also app-wide and require the `ADMIN` role. Older configuration versions depend on retaining the same decryption key until no runs reference them.
 - OAuth tokens are manually entered and do not refresh automatically. X length enforcement remains subject to X's weighted character rules; the API is the final authority.
 - Leases recover after expiry only when a retry request is made; there is no scheduled outbox worker or automatic startup recovery yet.
 - Adapter HTTP tests use mocked provider responses. The current test context does not apply Flyway migrations or verify behavior with live provider accounts; validate both against the deployment PostgreSQL version and provider-approved test accounts before production.

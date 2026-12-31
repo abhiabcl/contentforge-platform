@@ -10,7 +10,13 @@
 <header class="border-b border-slate-200 bg-white px-4 py-3">
     <div class="mx-auto flex max-w-4xl items-center justify-between">
         <h1 class="text-base font-semibold">LLM Settings</h1>
-        <a href="/ui/runs" class="text-xs font-medium text-blue-700 hover:text-blue-900">Back to Recent Runs</a>
+        <div class="flex items-center gap-4">
+            <a href="/ui/runs" class="text-xs font-medium text-blue-700 hover:text-blue-900">Back to Recent Runs</a>
+            <form method="post" th:action="@{/logout}">
+                <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
+                <button type="submit" class="text-xs font-medium text-slate-600 hover:text-slate-900">Sign out</button>
+            </form>
+        </div>
     </div>
 </header>
 
@@ -32,20 +38,59 @@
          class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800"
          role="alert" th:text="${llmError}">Settings could not be saved.</div>
 
-    <form method="post" action="/ui/llm"
+    <div class="rounded-lg border border-slate-200 bg-white p-4 text-xs text-slate-700">
+        <p>
+            Active for new runs:
+            <strong th:text="${activeProvider != null ? activeProvider + ' (version ' + activeVersion + ')' : 'startup properties (not saved)'}">
+                Active profile
+            </strong>
+        </p>
+        <p class="mt-1 text-slate-500">
+            Each provider keeps its own complete settings and encrypted credential. Selecting a provider loads its saved profile;
+            saving it makes that profile active for new runs. Existing runs keep their original version.
+        </p>
+    </div>
+
+    <form method="get" th:action="@{/ui/llm}"
+          class="rounded-xl border border-slate-200 bg-white p-4">
+        <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Provider profile</span>
+            <select name="provider" id="llm-provider" required onchange="this.form.submit()"
+                    class="w-full rounded-md border border-slate-300 px-3 py-2">
+                <option value="openai-compatible"
+                        th:selected="${settings.provider == 'openai-compatible'}">OpenAI-compatible</option>
+                <option value="gemini-interactions"
+                        th:selected="${settings.provider == 'gemini-interactions'}">Google Gemini Interactions</option>
+            </select>
+        </label>
+    </form>
+
+    <form method="post" th:action="@{/ui/llm}"
           class="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm md:grid-cols-2">
+        <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
+        <input type="hidden" name="provider" th:value="${settings.provider}">
         <div class="md:col-span-2">
-            <h2 class="text-sm font-semibold">OpenAI-compatible endpoint</h2>
+            <h2 class="text-sm font-semibold">Provider settings</h2>
             <p class="mt-1 text-[11px] text-slate-500">
-                OpenAI, OpenRouter, and compatible APIs are supported. HTTPS is required except for localhost development.
+                These values are saved independently for the selected provider.
             </p>
         </div>
         <label class="space-y-1 text-xs font-medium text-slate-700 md:col-span-2">
-            <span>Endpoint base URL</span>
+            <span th:text="${settings.provider == 'gemini-interactions' ? 'Interactions API URL' : 'Endpoint base URL'}">
+                Endpoint URL
+            </span>
             <input type="url" name="endpointUrl" required maxlength="1000"
                    th:value="${settings.endpointUrl}"
                    placeholder="https://api.openai.com/v1"
                    class="w-full rounded-md border border-slate-300 px-3 py-2">
+            <span th:if="${settings.provider == 'gemini-interactions'}"
+                  class="block font-normal text-slate-500">
+                Uses Google's native Interactions API and x-goog-api-key authentication.
+            </span>
+            <span th:if="${settings.provider == 'openai-compatible'}"
+                  class="block font-normal text-slate-500">
+                OpenAI, OpenRouter, and compatible chat-completions APIs are supported.
+            </span>
         </label>
 
         <label class="space-y-1 text-xs font-medium text-slate-700">
@@ -86,6 +131,15 @@
                    class="w-full rounded-md border border-slate-300 px-3 py-2">
         </label>
         <label class="space-y-1 text-xs font-medium text-slate-700">
+            <span>Estimated input prompt token budget</span>
+            <input type="number" name="maxInputTokens" required min="1" max="100000"
+                   th:value="${settings.maxInputTokens}"
+                   class="w-full rounded-md border border-slate-300 px-3 py-2">
+            <span class="block font-normal text-slate-500">
+                Approximate cross-provider budget; optional research and draft context is compacted first.
+            </span>
+        </label>
+        <label class="space-y-1 text-xs font-medium text-slate-700">
             <span>Request timeout (seconds)</span>
             <input type="number" name="requestTimeoutSeconds" required min="5" max="600"
                    th:value="${settings.requestTimeoutSeconds}"
@@ -116,10 +170,13 @@
             <span>API key</span>
             <input type="password" name="apiKey" maxlength="4000" autocomplete="new-password"
                    class="w-full rounded-md border border-slate-300 px-3 py-2"
-                   placeholder="Leave blank to keep the saved credential">
+                   placeholder="Leave blank to keep this provider's saved credential">
             <span class="block font-normal text-slate-500"
                   th:text="${credentialConfigured ? 'A credential is configured; its value is not displayed.' : 'No credential is currently configured.'}">
                 Credential status
+            </span>
+            <span class="block font-normal text-slate-500">
+                This credential is stored with this provider's profile; it is never shared with the other provider profile.
             </span>
         </label>
         <label class="flex items-center gap-2 text-xs text-rose-700 md:col-span-2">
@@ -135,13 +192,14 @@
         </div>
     </form>
 
-    <form method="post" action="/ui/llm/test"
+    <form method="post" th:action="@{/ui/llm/test}"
           class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+        <input type="hidden" th:name="${_csrf.parameterName}" th:value="${_csrf.token}">
         <div>
             <h2 class="text-sm font-semibold">Test active settings</h2>
-            <p class="text-[11px] text-slate-500">Sends a short prompt using the saved Writer model.</p>
+            <p class="text-[11px] text-slate-500">Tests the active saved profile, not an unsaved or inactive provider profile.</p>
         </div>
-        <button type="submit" th:disabled="${settings.version == 0}"
+        <button type="submit" th:disabled="${settings.version == 0 or settings.version != activeVersion}"
                 class="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50">
             Test connection
         </button>

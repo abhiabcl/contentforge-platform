@@ -38,6 +38,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.core.Authentication;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -263,11 +264,26 @@ public class WorkflowController {
         return ResponseEntity.ok(response);
     }
 
+    @PostMapping("/{runId}/publish/republish")
+    public ResponseEntity<?> republishGhostArticle(@PathVariable UUID runId) {
+        com.av.contentforge.spi.PublishResult result = publishingService.republishGhostArticle(runId);
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("runId", runId);
+        response.put("platform", "GHOST");
+        response.put("success", result.success());
+        response.put("externalId", result.externalId());
+        response.put("externalUrl", result.externalUrl());
+        response.put("error", result.errorMessage());
+        response.put("state", loadRunSnapshot(runId).state().name());
+        return ResponseEntity.ok(response);
+    }
+
     @PostMapping("/{runId}/decisions")
     public ResponseEntity<?> recordDecision(
             @PathVariable UUID runId,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
-            @RequestBody Map<String, Object> req
+            @RequestBody Map<String, Object> req,
+            Authentication authentication
     ) throws Exception {
         String action = String.valueOf(req.getOrDefault("action", "")).trim().toUpperCase(Locale.ROOT);
         if (action.isBlank()) {
@@ -275,7 +291,7 @@ public class WorkflowController {
         }
 
         int expectedRevision = ((Number) req.getOrDefault("expectedRevision", -1)).intValue();
-        String actorId = String.valueOf(req.getOrDefault("actorId", "reviewer-ui"));
+        String actorId = authentication.getName();
         String notes = req.get("notes") == null ? null : String.valueOf(req.get("notes"));
         String platform = req.get("platform") == null ? "MOCK_BLOG" : String.valueOf(req.get("platform"));
 

@@ -147,6 +147,53 @@ class PublisherAdapterTest {
         server.verify();
     }
 
+    @Test
+    void updatesExistingGhostPostWithFullArticleAndFreshUpdatedAt() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        PublisherCredentialStore credentials = credentials(
+                "GHOST",
+                Map.of("adminApiKey", "key-id:" + "a".repeat(64))
+        );
+        GhostPublisherAdapter adapter = new GhostPublisherAdapter(
+                builder.build(),
+                new com.fasterxml.jackson.databind.ObjectMapper(),
+                credentials,
+                configs("https://ghost.example"),
+                "https://ghost.example"
+        );
+        server.expect(requestTo("https://ghost.example/ghost/api/admin/posts/ghost-post-3/"))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header("Accept-Version", "v5.0"))
+                .andRespond(withSuccess("""
+                        {"posts":[{"id":"ghost-post-3","updated_at":"2026-12-31T12:00:00.000Z","url":"https://ghost.example/post/3/"}]}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://ghost.example/ghost/api/admin/posts/ghost-post-3/?source=html"))
+                .andExpect(method(HttpMethod.PUT))
+                .andExpect(content().json("""
+                        {
+                          "posts": [{
+                            "title":"Test title",
+                            "html":"<h1>Full article</h1>\\n<p>Complete body.</p>\\n",
+                            "updated_at":"2026-12-31T12:00:00.000Z"
+                          }]
+                        }
+                        """, false))
+                .andRespond(withSuccess(
+                        "{\"posts\":[{\"id\":\"ghost-post-3\",\"url\":\"https://ghost.example/post/3/\"}]}",
+                        MediaType.APPLICATION_JSON));
+
+        var result = adapter.republish(
+                request("GHOST", "# Full article\n\nComplete body."),
+                "ghost-post-3"
+        );
+
+        assertTrue(result.success());
+        assertEquals("ghost-post-3", result.externalId());
+        assertEquals("https://ghost.example/post/3/", result.externalUrl());
+        server.verify();
+    }
+
     private static PublishRequest request(String platform, String content) {
         return new PublishRequest(
                 java.util.UUID.randomUUID(),

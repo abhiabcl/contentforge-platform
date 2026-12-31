@@ -2,6 +2,8 @@ package com.av.contentforge.ai;
 
 import com.av.contentforge.config.LlmConfiguration;
 import com.av.contentforge.config.LlmRuntimeConfiguration;
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -15,6 +17,7 @@ import org.springframework.ai.openai.OpenAiChatModel;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.ai.openai.http.okhttp.OpenAiHttpClientBuilderCustomizer;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClientResponseException;
 
 @Component
 public class LlmRuntimeClientRegistry {
@@ -22,12 +25,15 @@ public class LlmRuntimeClientRegistry {
     private static final int MAX_CACHED_VERSIONS = 32;
 
     private final ObservationRegistry observationRegistry;
+    private final GeminiInteractionsClient geminiInteractionsClient;
     private final Map<ClientKey, ChatClient> clients = new LinkedHashMap<>(16, 0.75f, true);
 
     public LlmRuntimeClientRegistry(
-            ObservationRegistry observationRegistry
+            ObservationRegistry observationRegistry,
+            GeminiInteractionsClient geminiInteractionsClient
     ) {
         this.observationRegistry = observationRegistry;
+        this.geminiInteractionsClient = geminiInteractionsClient;
     }
 
     public ChatClient clientFor(LlmRuntimeConfiguration runtimeConfiguration, LlmRole role) {
@@ -52,31 +58,89 @@ public class LlmRuntimeClientRegistry {
 
     public void testConnection(LlmRuntimeConfiguration runtimeConfiguration) {
         LlmConfiguration configuration = runtimeConfiguration.configuration();
-        log.info("llm.settings.connection_test_started version={} endpoint={}",
-                configuration.version(), configuration.endpointUrl());
+        log.info("llm.settings.connection_test_started version={} provider={} model={} timeoutSeconds={} endpoint={}",
+                configuration.version(),
+                configuration.provider(),
+                configuration.writerModel(),
+                configuration.requestTimeoutSeconds(),
+                configuration.endpointUrl());
         try {
-            ChatClient client = clientFor(runtimeConfiguration, LlmRole.WRITER);
-            String content = client.prompt()
-                    .user("Reply with the single word OK.")
-                    .call()
-                    .content();
+            String content;
+            if ("gemini-interactions".equals(configuration.provider())) {
+                content = geminiInteractionsClient.complete(
+                        runtimeConfiguration,
+                        configuration.writerModel(),
+                        "You are checking model connectivity.",
+                        "Reply with the single word OK.",
+                        configuration.temperature(),
+                        configuration.topP(),
+                        Math.min(configuration.maxTokens(), 32),
+                        configuration.requestTimeoutSeconds(),
+                        String.class
+                ).text();
+            } else {
+                ChatClient client = clientFor(runtimeConfiguration, LlmRole.WRITER);
+                content = client.prompt()
+                        .user("Reply with the single word OK.")
+                        .call()
+                        .content();
+            }
             if (content == null || content.isBlank()) {
                 throw new IllegalStateException("The provider returned an empty response.");
             }
             log.info("llm.settings.connection_test_succeeded version={} model={}",
                     configuration.version(), configuration.writerModel());
         } catch (RuntimeException ex) {
-            log.warn("llm.settings.connection_test_failed version={} errorType={}",
-                    configuration.version(), ex.getClass().getSimpleName());
+            String reason = connectionFailureReason(ex);
+            Throwable rootCause = rootCause(ex);
+            log.warn("llm.settings.connection_test_failed version={} errorType={} rootCauseType={} reason={}",
+                    configuration.version(),
+                    ex.getClass().getSimpleName(),
+                    rootCause.getClass().getSimpleName(),
+                    reason);
             throw new LlmConnectionTestException(
-                    "Connection test failed (" + ex.getClass().getSimpleName() + "). Check the endpoint, model, and API credential.",
+                    "Connection test failed: " + reason + " Check the endpoint, model, and API credential.",
                     ex
             );
         }
     }
 
+    private static String connectionFailureReason(RuntimeException exception) {
+        Throwable cause = exception;
+        while (cause != null) {
+            if (cause instanceof HttpTimeoutException || cause instanceof SocketTimeoutException) {
+                return "The provider request timed out.";
+            }
+            cause = cause.getCause();
+        }
+        if (exception instanceof GeminiInteractionsClient.GeminiInteractionException
+                || exception instanceof RestClientResponseException) {
+            return safeDetail(exception.getMessage());
+        }
+        return "The provider request failed (" + rootCause(exception).getClass().getSimpleName() + ").";
+    }
+
+    private static String safeDetail(String message) {
+        if (message == null || message.isBlank()) {
+            return "The provider returned an unexpected response.";
+        }
+        String singleLine = message.replaceAll("[\\r\\n\\t]", " ").trim();
+        return singleLine.length() <= 240 ? singleLine : singleLine.substring(0, 240);
+    }
+
+    private static Throwable rootCause(Throwable exception) {
+        Throwable cause = exception;
+        while (cause.getCause() != null && cause.getCause() != cause) {
+            cause = cause.getCause();
+        }
+        return cause;
+    }
+
     private ChatClient buildClient(LlmRuntimeConfiguration runtimeConfiguration, LlmRole role) {
         LlmConfiguration configuration = runtimeConfiguration.configuration();
+        if (!"openai-compatible".equals(configuration.provider())) {
+            throw new IllegalStateException("The selected provider does not use OpenAI-compatible chat completions.");
+        }
         OpenAiChatOptions.Builder options = OpenAiChatOptions.builder()
                 .baseUrl(configuration.endpointUrl())
                 .model(modelFor(configuration, role))

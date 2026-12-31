@@ -83,6 +83,53 @@ public class PublishingService {
         return Map.copyOf(results);
     }
 
+    public PublishResult republishGhostArticle(UUID runId) {
+        GhostRepublishWork work = transactionTemplate.execute(status -> prepareGhostRepublish(runId));
+        if (work == null) {
+            throw new IllegalStateException("Could not prepare Ghost republishing for run " + runId);
+        }
+
+        RepublishablePublisherAdapter adapter = adapters.stream()
+                .filter(RepublishablePublisherAdapter.class::isInstance)
+                .map(RepublishablePublisherAdapter.class::cast)
+                .filter(candidate -> candidate.platform().equalsIgnoreCase("GHOST"))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("No republish-capable Ghost adapter is installed."));
+
+        PublishResult result;
+        try {
+            result = adapter.republish(work.request(), work.externalId());
+        } catch (RestClientException | IllegalArgumentException | IllegalStateException ex) {
+            result = new PublishResult(false, work.externalId(), work.externalUrl(), safeErrorMessage(ex));
+        }
+
+        PublishResult finalResult = result;
+        transactionTemplate.executeWithoutResult(status -> {
+            int updated = jdbc.sql("""
+                    UPDATE publish_attempts
+                    SET external_url = COALESCE(CAST(:externalUrl AS TEXT), external_url),
+                        last_error = :error,
+                        attempt_count = attempt_count + 1,
+                        updated_at = now()
+                    WHERE run_id = :runId
+                      AND platform = 'GHOST'
+                      AND status = 'PUBLISHED'
+                      AND external_id = :externalId
+                    """)
+                    .param("externalUrl", finalResult.externalUrl())
+                    .param("error", finalResult.success() ? null : finalResult.errorMessage())
+                    .param("runId", runId)
+                    .param("externalId", work.externalId())
+                    .update();
+            if (updated != 1) {
+                throw new IllegalStateException("Published Ghost post changed while its content was being updated.");
+            }
+        });
+        log.info("publisher.republish.completed platform=GHOST runId={} success={} externalId={}",
+                runId, result.success(), work.externalId());
+        return result;
+    }
+
     private PublishResult publishTarget(UUID runId, String platform, PublishWork work) {
         PublisherAdapter adapter = adapters.stream()
                 .filter(candidate -> candidate.platform().equalsIgnoreCase(platform))
@@ -105,13 +152,7 @@ public class PublishingService {
         } else {
             try {
                 Map<String, Object> draft = work.draft();
-                Object rawPosts = draft.get("platformPosts");
-                String platformContent = rawPosts instanceof Map<?, ?> posts
-                        ? stringValue(posts.get(platform))
-                        : null;
-                if ((platformContent == null || platformContent.isBlank()) && "MOCK_BLOG".equals(platform)) {
-                    platformContent = stringValue(draft.get("bodyMarkdown"));
-                }
+                String platformContent = contentForPlatform(platform, draft);
                 if (platformContent == null || platformContent.isBlank()) {
                     throw new IllegalStateException("No generated draft is available for platform " + platform + ".");
                 }
@@ -181,6 +222,61 @@ public class PublishingService {
             }
         });
         return new PublishWork(runId, List.copyOf(platforms), draft);
+    }
+
+    private GhostRepublishWork prepareGhostRepublish(UUID runId) {
+        Map<String, Object> run = jdbc.sql("""
+                SELECT state, active_revision
+                FROM workflow_runs
+                WHERE id = :id
+                """)
+                .param("id", runId)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("state", rs.getString("state"));
+                    row.put("active_revision", rs.getInt("active_revision"));
+                    return row;
+                })
+                .optional()
+                .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
+        RunState state = RunState.fromPersisted((String) run.get("state"));
+        if (state != RunState.PUBLISHED && state != RunState.PARTIAL_FAILURE) {
+            throw new IllegalStateException("Ghost content can be updated only for a published run.");
+        }
+
+        GhostPublication publication = jdbc.sql("""
+                SELECT external_id, external_url
+                FROM publish_attempts
+                WHERE run_id = :runId
+                  AND platform = 'GHOST'
+                  AND status = 'PUBLISHED'
+                  AND external_id IS NOT NULL
+                """)
+                .param("runId", runId)
+                .query((rs, rowNum) -> new GhostPublication(
+                        rs.getString("external_id"),
+                        rs.getString("external_url")
+                ))
+                .optional()
+                .orElseThrow(() -> new IllegalStateException("This run has no successfully published Ghost post to update."));
+
+        int revision = ((Number) run.get("active_revision")).intValue();
+        Object rawDraft = artifactStore.loadPriorArtifacts(runId, revision).get("WriterAgent");
+        if (!(rawDraft instanceof Map<?, ?> draft)) {
+            throw new IllegalStateException("WriterAgent draft is missing for run " + runId + ".");
+        }
+        String article = stringValue(draft.get("bodyMarkdown"));
+        if (article == null || article.isBlank()) {
+            throw new IllegalStateException("The saved WriterAgent article is empty for run " + runId + ".");
+        }
+        PublishRequest request = new PublishRequest(
+                runId,
+                "GHOST",
+                runId + ":GHOST",
+                stringValue(draft.get("title")),
+                article
+        );
+        return new GhostRepublishWork(request, publication.externalId(), publication.externalUrl());
     }
 
     private AttemptClaim claimAttempt(UUID runId, String platform, String idempotencyKey) {
@@ -309,11 +405,29 @@ public class PublishingService {
         return value == null ? null : String.valueOf(value);
     }
 
+    static String contentForPlatform(String platform, Map<String, Object> draft) {
+        if ("GHOST".equalsIgnoreCase(platform)) {
+            return stringValue(draft.get("bodyMarkdown"));
+        }
+        Object rawPosts = draft.get("platformPosts");
+        String platformContent = rawPosts instanceof Map<?, ?> posts
+                ? stringValue(posts.get(platform))
+                : null;
+        if ((platformContent == null || platformContent.isBlank()) && "MOCK_BLOG".equals(platform)) {
+            return stringValue(draft.get("bodyMarkdown"));
+        }
+        return platformContent;
+    }
+
     private record PublishWork(UUID runId, List<String> platforms, Map<String, Object> draft) {
         String idempotencyKey(String platform) {
             return runId + ":" + platform;
         }
     }
+
+    private record GhostPublication(String externalId, String externalUrl) {}
+
+    private record GhostRepublishWork(PublishRequest request, String externalId, String externalUrl) {}
 
     private record AttemptClaim(
             boolean claimed,

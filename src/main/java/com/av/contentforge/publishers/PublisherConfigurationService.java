@@ -146,6 +146,9 @@ public class PublisherConfigurationService {
         if (!Set.of("BLOG", "SOCIAL", "BOTH").contains(normalizedContentType)) {
             throw new IllegalArgumentException("Content type must be BLOG, SOCIAL, or BOTH.");
         }
+        if ("GHOST".equals(normalizedPlatform) && !"BLOG".equals(normalizedContentType)) {
+            throw new IllegalArgumentException("Ghost publication requires the full BLOG article format.");
+        }
         String normalizedAuthType = authType == null
                 ? ""
                 : authType.trim().toUpperCase(Locale.ROOT);

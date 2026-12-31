@@ -49,7 +49,42 @@ class LlmSettingsServiceTest {
     }
 
     @Test
-    void persistsEncryptedImmutableVersionsAndPreservesExistingCredential() {
+    void rejectsUnsupportedProvider() {
+        LlmSettingsService service = service();
+        LlmSettingsUpdate valid = update(
+                "https://api.example.com/v1",
+                "research-a",
+                "writer-a",
+                "critic-a",
+                0.2,
+                1.0,
+                4096,
+                60,
+                1,
+                2
+        );
+
+        assertThrows(IllegalArgumentException.class, () -> service.save(new LlmSettingsUpdate(
+                "unsupported",
+                valid.endpointUrl(),
+                valid.researchModel(),
+                valid.writerModel(),
+                valid.criticModel(),
+                valid.temperature(),
+                valid.topP(),
+                valid.maxTokens(),
+                valid.maxInputTokens(),
+                valid.requestTimeoutSeconds(),
+                valid.maxRetries(),
+                valid.maxRevisions(),
+                valid.maxRunCostUsd(),
+                valid.apiKey(),
+                valid.clearApiKey()
+        )));
+    }
+
+    @Test
+    void persistsImmutableProviderProfilesAndKeepsCredentialsSeparated() {
         DriverManagerDataSource dataSource =
                 new DriverManagerDataSource("jdbc:h2:mem:llm-settings-test;MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");
         JdbcClient jdbc = JdbcClient.create(dataSource);
@@ -65,6 +100,7 @@ class LlmSettingsServiceTest {
                     temperature DOUBLE PRECISION NOT NULL,
                     top_p DOUBLE PRECISION NOT NULL,
                     max_tokens INT NOT NULL,
+                    max_input_tokens INT NOT NULL,
                     request_timeout_seconds INT NOT NULL,
                     max_retries INT NOT NULL,
                     max_revisions INT NOT NULL,
@@ -84,8 +120,16 @@ class LlmSettingsServiceTest {
                 jdbc,
                 new ContentForgeAiProperties(null, null, null, null),
                 encodedKey,
+                "openai-compatible",
                 "",
                 "https://api.openai.com/v1",
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+                "research-a",
+                "writer-a",
+                "critic-a",
+                500,
+                4096,
                 Duration.ofSeconds(60)
         );
         String apiKey = "llm-secret-value";
@@ -112,7 +156,8 @@ class LlmSettingsServiceTest {
                 .query(String.class)
                 .single();
 
-        LlmConfiguration second = service.save(update(
+        LlmConfiguration second = service.save(updateWithProvider(
+                "gemini-interactions",
                 "https://api.example.com/v1",
                 "research-b",
                 "writer-b",
@@ -120,17 +165,42 @@ class LlmSettingsServiceTest {
                 0.3,
                 0.9,
                 2048,
+                700,
                 90,
                 2,
                 3,
-                null
+                "gemini-secret-value"
         ));
 
         assertEquals(first.version() + 1, second.version());
         assertFalse(ciphertext.contains(apiKey));
         assertEquals(apiKey, service.runtimeConfiguration(first.version()).apiKey());
-        assertEquals(apiKey, service.runtimeConfiguration(second.version()).apiKey());
+        assertEquals("gemini-secret-value", service.runtimeConfiguration(second.version()).apiKey());
         assertEquals(second.version(), service.activeConfiguration().orElseThrow().version());
+        assertEquals("gemini-interactions", second.provider());
+        assertEquals(700, second.maxInputTokens());
+
+        LlmConfiguration third = service.save(updateWithProvider(
+                "openai-compatible",
+                "https://openrouter.ai/api/v1",
+                "nvidia/nemotron-3.5-super-vl:free",
+                "nvidia/nemotron-3.5-super-vl:free",
+                "nvidia/nemotron-3.5-super-vl:free",
+                0.4,
+                0.8,
+                4096,
+                1200,
+                120,
+                1,
+                4,
+                null
+        ));
+
+        assertEquals(second.version() + 1, third.version());
+        assertEquals(apiKey, service.runtimeConfiguration(third.version()).apiKey());
+        assertEquals(third.version(), service.configurationForProvider("openai-compatible").version());
+        assertEquals(second.version(), service.configurationForProvider("gemini-interactions").version());
+        assertEquals(third.version(), service.activeConfiguration().orElseThrow().version());
     }
 
     private static LlmSettingsService service() {
@@ -138,8 +208,16 @@ class LlmSettingsServiceTest {
                 null,
                 new ContentForgeAiProperties(null, null, null, null),
                 "",
+                "openai-compatible",
                 "",
                 "https://api.openai.com/v1",
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                500,
+                4096,
                 Duration.ofSeconds(60)
         );
     }
@@ -184,7 +262,8 @@ class LlmSettingsServiceTest {
             int revisions,
             String apiKey
     ) {
-        return new LlmSettingsUpdate(
+        return updateWithProvider(
+                "openai-compatible",
                 endpoint,
                 researchModel,
                 writerModel,
@@ -192,6 +271,39 @@ class LlmSettingsServiceTest {
                 temperature,
                 topP,
                 maxTokens,
+                500,
+                timeoutSeconds,
+                retries,
+                revisions,
+                apiKey
+        );
+    }
+
+    private static LlmSettingsUpdate updateWithProvider(
+            String provider,
+            String endpoint,
+            String researchModel,
+            String writerModel,
+            String criticModel,
+            double temperature,
+            double topP,
+            int maxTokens,
+            int maxInputTokens,
+            int timeoutSeconds,
+            int retries,
+            int revisions,
+            String apiKey
+    ) {
+        return new LlmSettingsUpdate(
+                provider,
+                endpoint,
+                researchModel,
+                writerModel,
+                criticModel,
+                temperature,
+                topP,
+                maxTokens,
+                maxInputTokens,
                 timeoutSeconds,
                 retries,
                 revisions,

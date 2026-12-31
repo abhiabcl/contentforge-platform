@@ -3,7 +3,7 @@
 ## Overview
 `contentforge-platform` is a multi-agent content orchestration service built with **Java 21**, **Spring Boot**, **Spring AI**, **PostgreSQL** (`JdbcClient` + JSONB), and **Flyway**. It executes a typed agent pipeline with human-in-the-loop (HITL) decisions, immutable per-revision artifacts, isolated failure telemetry, and idempotent publishing:
 
-`ResearchAgent` → `WriterAgent` → `CriticAgent` → `PENDING_APPROVAL` → `POST /api/runs/{runId}/decision` (`APPROVE` | `REQUEST_CHANGES` | `REJECT`) → `PUBLISHED` / `REJECTED`
+`ResearchAgent` → `WriterAgent` → `CriticAgent` → `PENDING_APPROVAL` → `POST /api/runs/{runId}/decisions` (`APPROVE` | `REQUEST_CHANGES` | `REJECT`) → `PUBLISHED` / `REJECTED`
 
 This README serves as both a verification summary and an operational context brief for AI coding agents implementing future features without breaking existing invariants.
 
@@ -24,7 +24,7 @@ Before modifying code, assume these invariants hold unless a Flyway migration an
 4. **Context separation:** Pass `priorArtifacts` via `WorkflowContext`, not nested inside `input_payload`.
 5. **Audit accuracy:** Always record `approval_events.revision` using the run's actual `active_revision` (never hardcoded `1`).
 6. **Telemetry deduplication & rollback safety:** Persist failure telemetry via `ExecutionTelemetryService` (`REQUIRES_NEW`, 7-arg signatures, `revision` populated) and throw `TelemetryRecordedException` so outer rollbacks do not produce duplicate `PIPELINE` failure rows.
-7. **Single decision route:** Keep a single `@PostMapping("/{runId}/decision")` handler on `WorkflowController` returning `ResponseEntity<?>` (no separate `/api/runs/{runId}/run` endpoint).
+7. **Single decision route:** Keep a single `@PostMapping("/{runId}/decisions")` handler on `WorkflowController` returning `ResponseEntity<?>` (no separate `/api/runs/{runId}/run` endpoint).
 8. **Registry lookups:** Resolve steps through `AgentRegistry.find(stepName).orElseThrow(...)`.
 9. **Shell test portability:** Keep CLI scripts compatible with environments lacking `jq`; use `python3` and separate body/status temp files.
 10. **Credential hygiene:** Do not commit hardcoded database credentials or connection strings in tracked scripts; source local overrides from untracked `.env.local` or CI secrets.
@@ -47,12 +47,12 @@ Before modifying code, assume these invariants hold unless a Flyway migration an
 | **Agents** | `WriterAgent` | Drafts `title`, `bodyMarkdown`, `socialCopy` using `activeRevision`, research context, prior artifacts, and `reviewerNotes`. |
 | **Agents** | `CriticAgent` | Critiques draft artifacts before HITL review (note: current stub/deterministic evaluation may produce identical hashes across revisions). |
 | **Publishers** | `PublishingService` | Transactional `publishNow(UUID runId, String platform)` with `FOR UPDATE`, state guards (`APPROVED`, `SCHEDULED`, `PARTIAL_FAILURE`), idempotency tracking in `publish_attempts` (`LEASED` → `PUBLISHED` \| `FAILED`). |
-| **Web** | `WorkflowController` | `POST /api/runs`, `GET /api/runs/{runId}`, `POST /api/runs/{runId}/decision` (`DEFAULT_BRAND_ID = 11111111-1111-1111-1111-111111111111`, `DEFAULT_STEPS`). |
+| **Web** | `WorkflowController` | `POST /api/runs`, `GET /api/runs/{runId}`, `POST /api/runs/{runId}/decisions` (`DEFAULT_BRAND_ID = 11111111-1111-1111-1111-111111111111`, `DEFAULT_STEPS`). |
 
 ### Applied Integration Fixes (Do Not Regress)
 - **`PipelineRunner`:** Removed a stale `step.execute(ctx, inputPayload)` call that triggered `ClassCastException` (`ImmutableCollections$Map1` cannot cast to `ResearchInput`); wired failure paths through `recordFailureSafe` and `TelemetryRecordedException`.
 - **`ExecutionTelemetryService`:** Enforced `REQUIRES_NEW` failure persistence and 7-arg signatures so `agent_executions` captures `revision` without duplicate `PIPELINE` rows.
-- **`WorkflowController`:** Removed duplicate `@PostMapping("/{runId}/decision")` methods, fixed `ResponseEntity<?>` generic syntax, unified `JdbcClient` usage, and replaced hardcoded `revision = 1` in `approval_events`.
+- **`WorkflowController`:** Removed duplicate `@PostMapping("/{runId}/decisions")` methods, fixed `ResponseEntity<?>` generic syntax, unified `JdbcClient` usage, and replaced hardcoded `revision = 1` in `approval_events`.
 
 ---
 
@@ -67,13 +67,15 @@ Before modifying code, assume these invariants hold unless a Flyway migration an
 
 ## API Contracts (Current v1)
 
+- All API routes require an authenticated session. Browser and API state-changing requests require a CSRF token. Use `/login`; decisions are attributed to the authenticated account, not to an `actorId` supplied by the caller.
 - `POST /api/runs`
   - Request: `{"topicDescription": "...", "contentType": "BOTH" | "BLOG" | "SOCIAL"}`
   - Response (`200`): `{"runId": "<uuid>", "state": "PENDING_APPROVAL"}`
 - `GET /api/runs/{runId}`
   - Response (`200`): Run summary (`id`, `state`, `active_revision`, `updated_at`).
-- `POST /api/runs/{runId}/decision`
-  - Request: `{"action": "APPROVE" | "REQUEST_CHANGES" | "REJECT", "actorId": "...", "notes": "...", "platform": "MOCK_BLOG", "expectedRevision": 2}`
+- `POST /api/runs/{runId}/decisions`
+  - Request: `{"action": "APPROVE" | "REQUEST_CHANGES" | "REJECT", "notes": "...", "platform": "MOCK_BLOG", "expectedRevision": 2}`
+  - Authorization: `ADMIN` or `REVIEWER`; actor is derived from the signed-in session.
   - Response (`200`): Updated run summary or revision result (`runId`, `activeRevision`, `state`, `updatedAt`).
 
 ---
@@ -89,10 +91,10 @@ Before modifying code, assume these invariants hold unless a Flyway migration an
      -d '{"topicDescription":"revision-2-lineage-check","contentType":"BLOG"}' \
      | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('runId') or d.get('id'))")
 
-   curl -sS -w "\n%{http_code}" -X POST "${API_BASE}/api/runs/${RUN_ID}/decision" \
+   curl -sS -w "\n%{http_code}" -X POST "${API_BASE}/api/runs/${RUN_ID}/decisions" \
      -H "Content-Type: application/json" \
      -H "Idempotency-Key: req-changes-${RUN_ID}" \
-     -d '{"action":"REQUEST_CHANGES","actorId":"reviewer-1","expectedRevision":1,"notes":"Tighten intro and add concrete DB example"}'
+     -d '{"action":"REQUEST_CHANGES","expectedRevision":1,"notes":"Tighten intro and add concrete DB example"}'
    
 
 ## Non-Breaking Implementation Protocol for Future Agents

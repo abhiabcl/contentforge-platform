@@ -106,6 +106,7 @@ public class UiRunQueryService {
             int activeRevision,
             int maxRevisions,
             boolean revisionLimitReached,
+            boolean ghostPostPublished,
             List<ThreadMessageView> messages
     ) {}
 
@@ -224,7 +225,15 @@ public class UiRunQueryService {
                        state,
                        active_revision,
                        COALESCE((input_payload->>'llmMaxRevisions')::int, :defaultMaxRevisions) AS max_revisions,
-                       created_at
+                       created_at,
+                       EXISTS (
+                           SELECT 1
+                           FROM publish_attempts
+                           WHERE publish_attempts.run_id = workflow_runs.id
+                             AND publish_attempts.platform = 'GHOST'
+                             AND publish_attempts.status = 'PUBLISHED'
+                             AND publish_attempts.external_id IS NOT NULL
+                       ) AS ghost_post_published
                 FROM workflow_runs
                 WHERE id = :runId
                 """)
@@ -237,7 +246,8 @@ public class UiRunQueryService {
                         safeTrim(rs.getString("state")),
                         rs.getInt("active_revision"),
                         rs.getInt("max_revisions"),
-                        toInstantOrEpoch(rs.getTimestamp("created_at"))
+                        toInstantOrEpoch(rs.getTimestamp("created_at")),
+                        rs.getBoolean("ghost_post_published")
                 })
                 .optional();
 
@@ -252,6 +262,7 @@ public class UiRunQueryService {
         int activeRevision = (int) run[4];
         int runMaxRevisions = (int) run[5];
         Instant createdAt = (Instant) run[6];
+        boolean ghostPostPublished = (boolean) run[7];
 
         List<ThreadMessageView> messages = new ArrayList<>();
         messages.add(new ThreadMessageView(
@@ -369,11 +380,14 @@ public class UiRunQueryService {
                     String status = safeTrim(rs.getString("status"));
 
                     String body;
-                    if (externalId != null && !externalId.isBlank()) {
+                    if (lastError != null && !lastError.isBlank()) {
+                        body = "Latest update error: " + lastError
+                                + (externalId != null && !externalId.isBlank()
+                                        ? " · Existing external ID: " + externalId
+                                        : "");
+                    } else if (externalId != null && !externalId.isBlank()) {
                         body = "External ID: " + externalId
                                 + (externalUrl != null && !externalUrl.isBlank() ? " · URL: " + externalUrl : "");
-                    } else if (lastError != null && !lastError.isBlank()) {
-                        body = lastError;
                     } else {
                         body = "Status: " + status;
                     }
@@ -403,6 +417,7 @@ public class UiRunQueryService {
                 activeRevision,
                 runMaxRevisions,
                 runMaxRevisions > 0 && activeRevision >= runMaxRevisions,
+                ghostPostPublished,
                 messages
         ));
     }

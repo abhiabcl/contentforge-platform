@@ -3,6 +3,7 @@ package com.av.contentforge.agents;
 import com.av.contentforge.ai.LlmTelemetrySink;
 import com.av.contentforge.ai.LlmRole;
 import com.av.contentforge.ai.LlmRunConfigurationSnapshot;
+import com.av.contentforge.ai.PromptBudgeter;
 import com.av.contentforge.ai.StructuredLlmGateway;
 import com.av.contentforge.config.ContentForgeAiProperties;
 import com.av.contentforge.spi.AgentStep;
@@ -82,34 +83,34 @@ public class CriticAgent implements AgentStep<CriticInput, CriticOutput> {
         ResearchOutput research = input != null ? input.research() : null;
         var configVersion = LlmRunConfigurationSnapshot.versionFrom(context);
 
-        log.info("[AGENT] start name={} runId={} revision={} provider={} model={} draftChars={} researchSources={}",
+        log.info("[AGENT] start name={} runId={} revision={} configVersion={} bootstrapProvider={} bootstrapModel={} draftChars={} researchSources={}",
                 agentName(),
                 context != null ? context.runId() : null,
                 context != null ? context.activeRevision() : null,
-                configVersion.isPresent() ? "openai-compatible" : (aiProps != null ? aiProps.provider() : null),
-                configVersion.isPresent()
-                        ? "config-version-" + configVersion.get()
-                        : (aiProps != null ? aiProps.models().critic() : null),
+                configVersion.orElse(null),
+                configVersion.isPresent() ? null : (aiProps != null ? aiProps.provider() : null),
+                configVersion.isPresent() ? null : (aiProps != null ? aiProps.models().critic() : null),
                 draft != null && draft.bodyMarkdown() != null ? draft.bodyMarkdown().length() : 0,
                 research != null && research.sources() != null ? research.sources().size() : 0);
 
         if (configVersion.isPresent() || (isLiveProvider() && criticChatClient != null)) {
-            StringBuilder userPrompt = new StringBuilder();
-            userPrompt.append("Draft:\n").append(draft).append("\n\n");
-            userPrompt.append("Research:\n").append(research).append("\n");
+            List<PromptBudgeter.Section> userSections = List.of(
+                    PromptBudgeter.Section.optional("Draft to review", AgentPromptContextFormatter.draft(draft), 20),
+                    PromptBudgeter.Section.optional("Research sources", AgentPromptContextFormatter.research(research), 10)
+            );
 
             StructuredLlmGateway.LlmResult<CriticOutput> result = configVersion.isPresent()
                     ? gateway.callStructured(
                             configVersion.get(),
                             LlmRole.CRITIC,
                             SYSTEM_PROMPT,
-                            userPrompt.toString(),
+                            userSections,
                             CriticOutput.class
                     )
                     : gateway.callStructured(
                             criticChatClient,
                             SYSTEM_PROMPT,
-                            userPrompt.toString(),
+                            userSections,
                             aiProps.models().critic(),
                             CriticOutput.class
                     );

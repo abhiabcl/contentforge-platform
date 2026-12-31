@@ -12,6 +12,7 @@ public record LlmConfiguration(
         double temperature,
         double topP,
         int maxTokens,
+        int maxInputTokens,
         int requestTimeoutSeconds,
         int maxRetries,
         int maxRevisions,

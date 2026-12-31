@@ -36,23 +36,50 @@ public class LlmSettingsService {
     private final ContentForgeAiProperties aiProperties;
     private final SecureRandom secureRandom = new SecureRandom();
     private final String encryptionKey;
+    private final String bootstrapProvider;
     private final String bootstrapApiKey;
     private final String bootstrapEndpoint;
+    private final String legacyBootstrapEndpoint;
+    private final String bootstrapModel;
+    private final String bootstrapResearchModel;
+    private final String bootstrapWriterModel;
+    private final String bootstrapCriticModel;
+    private final int bootstrapMaxInputTokens;
+    private final int bootstrapMaxOutputTokens;
     private final int bootstrapTimeoutSeconds;
 
     public LlmSettingsService(
             JdbcClient jdbc,
             ContentForgeAiProperties aiProperties,
             @Value("${contentforge.llm.credentials.encryption-key:}") String encryptionKey,
-            @Value("${spring.ai.openai.api-key:}") String bootstrapApiKey,
-            @Value("${spring.ai.openai.base-url:https://api.openai.com/v1}") String bootstrapEndpoint,
+            @Value("${contentforge.llm.provider:openai-compatible}") String bootstrapProvider,
+            @Value("${contentforge.llm.api-key:${spring.ai.openai.api-key:}}") String bootstrapApiKey,
+            @Value("${contentforge.llm.endpoint-url:}") String bootstrapEndpoint,
+            @Value("${spring.ai.openai.base-url:}") String legacyBootstrapEndpoint,
+            @Value("${contentforge.llm.model:gpt-4o-mini}") String bootstrapModel,
+            @Value("${contentforge.llm.research-model:${contentforge.llm.model:gpt-4o-mini}}")
+            String bootstrapResearchModel,
+            @Value("${contentforge.llm.writer-model:${contentforge.llm.model:gpt-4o-mini}}")
+            String bootstrapWriterModel,
+            @Value("${contentforge.llm.critic-model:${contentforge.llm.model:gpt-4o-mini}}")
+            String bootstrapCriticModel,
+            @Value("${contentforge.llm.max-input-tokens:500}") int bootstrapMaxInputTokens,
+            @Value("${contentforge.llm.max-output-tokens:4096}") int bootstrapMaxOutputTokens,
             @Value("${contentforge.ai.call-timeout:240s}") Duration bootstrapTimeout
     ) {
         this.jdbc = jdbc;
         this.aiProperties = aiProperties;
         this.encryptionKey = encryptionKey;
+        this.bootstrapProvider = bootstrapProvider;
         this.bootstrapApiKey = bootstrapApiKey;
         this.bootstrapEndpoint = bootstrapEndpoint;
+        this.legacyBootstrapEndpoint = legacyBootstrapEndpoint;
+        this.bootstrapModel = bootstrapModel;
+        this.bootstrapResearchModel = bootstrapResearchModel;
+        this.bootstrapWriterModel = bootstrapWriterModel;
+        this.bootstrapCriticModel = bootstrapCriticModel;
+        this.bootstrapMaxInputTokens = bootstrapMaxInputTokens;
+        this.bootstrapMaxOutputTokens = bootstrapMaxOutputTokens;
         this.bootstrapTimeoutSeconds = Math.toIntExact(Math.max(5, Math.min(600, bootstrapTimeout.toSeconds())));
     }
 
@@ -62,6 +89,13 @@ public class LlmSettingsService {
 
     public Optional<LlmConfiguration> activeConfiguration() {
         return activeVersion().map(this::configurationForVersion);
+    }
+
+    public LlmConfiguration configurationForProvider(String provider) {
+        String normalizedProvider = normalizeProvider(provider);
+        return latestVersionForProvider(normalizedProvider)
+                .map(this::configurationForVersion)
+                .orElseGet(() -> defaultConfiguration(normalizedProvider));
     }
 
     public LlmRuntimeConfiguration runtimeConfiguration(long version) {
@@ -76,7 +110,7 @@ public class LlmSettingsService {
     @Transactional
     public LlmConfiguration save(LlmSettingsUpdate update) {
         validate(update);
-        long activeVersion = jdbc.sql("""
+        jdbc.sql("""
                 SELECT COALESCE(active_version, 0)
                 FROM llm_configuration_state
                 WHERE singleton_id = 1
@@ -84,9 +118,10 @@ public class LlmSettingsService {
                 """)
                 .query(Long.class)
                 .single();
-        Long oldVersion = activeVersion == 0 ? null : activeVersion;
 
-        String oldCiphertext = oldVersion == null ? null : encryptedApiKey(oldVersion);
+        String provider = normalizeProvider(update.provider());
+        Long providerVersion = latestVersionForProvider(provider).orElse(null);
+        String oldCiphertext = providerVersion == null ? null : encryptedApiKey(providerVersion);
         if (oldCiphertext != null) {
             decrypt(oldCiphertext);
         }
@@ -100,9 +135,9 @@ public class LlmSettingsService {
             ciphertext = encrypt(normalizedApiKey);
         } else if (update.clearApiKey()) {
             ciphertext = null;
-        } else if (oldCiphertext != null) {
+        } else if (providerVersion != null) {
             ciphertext = oldCiphertext;
-        } else if (oldVersion != null) {
+        } else if (!provider.equals(normalizeProvider(bootstrapProvider))) {
             ciphertext = null;
         } else {
             ciphertext = trimToNull(bootstrapApiKey) == null ? null : encrypt(bootstrapApiKey.trim());
@@ -113,15 +148,16 @@ public class LlmSettingsService {
                 INSERT INTO llm_configuration_versions (
                     provider, endpoint_url, encrypted_api_key,
                     research_model, writer_model, critic_model,
-                    temperature, top_p, max_tokens, request_timeout_seconds,
+                    temperature, top_p, max_tokens, max_input_tokens, request_timeout_seconds,
                     max_retries, max_revisions, max_run_cost_usd
                 ) VALUES (
-                    'openai-compatible', :endpointUrl, :encryptedApiKey,
+                    :provider, :endpointUrl, :encryptedApiKey,
                     :researchModel, :writerModel, :criticModel,
-                    :temperature, :topP, :maxTokens, :requestTimeoutSeconds,
+                    :temperature, :topP, :maxTokens, :maxInputTokens, :requestTimeoutSeconds,
                     :maxRetries, :maxRevisions, :maxRunCostUsd
                 )
                 """)
+                .param("provider", provider)
                 .param("endpointUrl", normalizeEndpoint(update.endpointUrl()))
                 .param("encryptedApiKey", ciphertext)
                 .param("researchModel", update.researchModel().trim())
@@ -130,6 +166,7 @@ public class LlmSettingsService {
                 .param("temperature", update.temperature())
                 .param("topP", update.topP())
                 .param("maxTokens", update.maxTokens())
+                .param("maxInputTokens", update.maxInputTokens())
                 .param("requestTimeoutSeconds", update.requestTimeoutSeconds())
                 .param("maxRetries", update.maxRetries())
                 .param("maxRevisions", update.maxRevisions())
@@ -150,8 +187,9 @@ public class LlmSettingsService {
 
         LlmConfiguration saved = configurationForVersion(version);
         Runnable logSave = () -> log.info(
-                "llm.settings.saved version={} endpoint={} models=[research={},writer={},critic={}] credentialConfigured={}",
+                "llm.settings.saved version={} provider={} endpoint={} models=[research={},writer={},critic={}] credentialConfigured={}",
                 saved.version(),
+                saved.provider(),
                 saved.endpointUrl(),
                 saved.researchModel(),
                 saved.writerModel(),
@@ -181,6 +219,19 @@ public class LlmSettingsService {
                 .filter(version -> version > 0);
     }
 
+    private Optional<Long> latestVersionForProvider(String provider) {
+        return jdbc.sql("""
+                SELECT version
+                FROM llm_configuration_versions
+                WHERE provider = :provider
+                ORDER BY version DESC
+                LIMIT 1
+                """)
+                .param("provider", provider)
+                .query(Long.class)
+                .optional();
+    }
+
     private LlmConfiguration configurationForVersion(long version) {
         return loadVersion(version).configuration();
     }
@@ -189,7 +240,7 @@ public class LlmSettingsService {
         return jdbc.sql("""
                 SELECT version, provider, endpoint_url, encrypted_api_key,
                        research_model, writer_model, critic_model,
-                       temperature, top_p, max_tokens, request_timeout_seconds,
+                       temperature, top_p, max_tokens, max_input_tokens, request_timeout_seconds,
                        max_retries, max_revisions, max_run_cost_usd
                 FROM llm_configuration_versions
                 WHERE version = :version
@@ -208,6 +259,7 @@ public class LlmSettingsService {
                                     rs.getDouble("temperature"),
                                     rs.getDouble("top_p"),
                                     rs.getInt("max_tokens"),
+                                    rs.getInt("max_input_tokens"),
                                     rs.getInt("request_timeout_seconds"),
                                     rs.getInt("max_retries"),
                                     rs.getInt("max_revisions"),
@@ -234,25 +286,47 @@ public class LlmSettingsService {
     }
 
     private LlmConfiguration defaultConfiguration() {
-        ContentForgeAiProperties.Models models = aiProperties.models();
+        return defaultConfiguration(normalizeProvider(bootstrapProvider));
+    }
+
+    private LlmConfiguration defaultConfiguration(String provider) {
         ContentForgeAiProperties.Budgets budgets = aiProperties.budgets();
         ContentForgeAiProperties.Timeouts timeouts = aiProperties.timeouts();
-        String endpoint = trimToNull(bootstrapEndpoint);
+        boolean usesBootstrapDefaults = provider.equals(normalizeProvider(bootstrapProvider));
+        String endpoint = usesBootstrapDefaults ? trimToNull(bootstrapEndpoint) : null;
+        if (endpoint == null && "gemini-interactions".equals(provider)) {
+            endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions";
+        }
+        if (endpoint == null && usesBootstrapDefaults) {
+            endpoint = trimToNull(legacyBootstrapEndpoint);
+        }
+        String defaultModel = usesBootstrapDefaults ? trimToNull(bootstrapModel) : null;
+        if (defaultModel == null) {
+            defaultModel = "gemini-interactions".equals(provider) ? "gemini-4-hydrogen" : "gpt-4o-mini";
+        }
+        String researchModel = usesBootstrapDefaults ? trimToNull(bootstrapResearchModel) : null;
+        String writerModel = usesBootstrapDefaults ? trimToNull(bootstrapWriterModel) : null;
+        String criticModel = usesBootstrapDefaults ? trimToNull(bootstrapCriticModel) : null;
         return new LlmConfiguration(
                 0,
-                "openai-compatible",
-                endpoint == null ? "https://api.openai.com/v1" : endpoint,
-                models.research(),
-                models.writer(),
-                models.critic(),
+                provider,
+                endpoint == null
+                        ? ("gemini-interactions".equals(provider)
+                                ? "https://generativelanguage.googleapis.com/v1beta/interactions"
+                                : "https://api.openai.com/v1")
+                        : endpoint,
+                researchModel == null ? defaultModel : researchModel,
+                writerModel == null ? defaultModel : writerModel,
+                criticModel == null ? defaultModel : criticModel,
                 0.2,
                 1.0,
-                4096,
+                bootstrapMaxOutputTokens,
+                bootstrapMaxInputTokens,
                 bootstrapTimeoutSeconds,
                 Math.max(0, Math.min(5, timeouts.maxRetries())),
                 Math.max(0, Math.min(20, budgets.maxRevisions())),
                 budgets.maxRunCostUsd(),
-                bootstrapCredentialConfigured()
+                usesBootstrapDefaults && bootstrapCredentialConfigured()
         );
     }
 
@@ -260,6 +334,7 @@ public class LlmSettingsService {
         if (update == null) {
             throw new IllegalArgumentException("LLM settings are required.");
         }
+        normalizeProvider(update.provider());
         normalizeEndpoint(update.endpointUrl());
         validateModel(update.researchModel(), "Research");
         validateModel(update.writerModel(), "Writer");
@@ -272,6 +347,9 @@ public class LlmSettingsService {
         }
         if (update.maxTokens() < 1 || update.maxTokens() > 100_000) {
             throw new IllegalArgumentException("Maximum response tokens must be between 1 and 100,000.");
+        }
+        if (update.maxInputTokens() < 1 || update.maxInputTokens() > 100_000) {
+            throw new IllegalArgumentException("Maximum estimated input tokens must be between 1 and 100,000.");
         }
         if (update.requestTimeoutSeconds() < 5 || update.requestTimeoutSeconds() > 600) {
             throw new IllegalArgumentException("Request timeout must be between 5 and 600 seconds.");
@@ -299,9 +377,20 @@ public class LlmSettingsService {
         }
     }
 
+    private static String normalizeProvider(String provider) {
+        if (provider == null || provider.isBlank()) {
+            throw new IllegalArgumentException("Select an LLM provider.");
+        }
+        String normalized = provider.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!normalized.equals("openai-compatible") && !normalized.equals("gemini-interactions")) {
+            throw new IllegalArgumentException("Provider must be openai-compatible or gemini-interactions.");
+        }
+        return normalized;
+    }
+
     private static String normalizeEndpoint(String endpoint) {
         if (endpoint == null || endpoint.isBlank() || endpoint.trim().length() > 1000) {
-            throw new IllegalArgumentException("OpenAI-compatible endpoint URL is required.");
+            throw new IllegalArgumentException("An LLM provider endpoint URL is required.");
         }
         String normalized = endpoint.trim().replaceAll("/+$", "");
         URI uri;
